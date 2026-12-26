@@ -1,6 +1,6 @@
 # 构建说明
 
-仓库只包含源码和插件内置的 `assets/dsh-uhid-mouse.jar`；APK、插件 tgz、dex、keystore 和构建目录都不入库。以下步骤不依赖 Gradle，按现有源码的手动构建方式整理。
+仓库只包含源码、插件内置的 `assets/dsh-uhid-mouse.jar`，以及 `release/` 中当前版本的两个发布文件（插件 tgz 和伴生 APK）。其他 APK、dex、keystore 和构建目录都不入库。以下步骤不依赖 Gradle，按现有源码的手动构建方式整理。
 
 ## 前置工具
 
@@ -160,6 +160,7 @@ unzip -l plugin/assets/dsh-uhid-mouse.jar
 - 不要提交未经脱敏的个人截图、设备标识或日志；
 - 检查 `git status` 和 `git ls-files`，确认只有本仓库的源码和文档；
 - Release 只放当前版本的插件 tgz 和伴生 APK，不放 keystore、构建目录或旧版本。
+- 仓库的 `release/` 只保留当前版本的这两个发布文件；它们与 GitHub Release 的附件一致。
 
 ## 本环境的验证记录
 

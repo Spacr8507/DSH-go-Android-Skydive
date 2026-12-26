@@ -19,6 +19,17 @@
 - **插件自动选择光标来源**：优先复用已经运行的 UHID 或伴生 App；两者都没有时，会先尝试用 `dshskydive://start` 拉起伴生 App，再用 Android Shell 启动 UHID。没有安装伴生 App 且 Android Shell 可用时，走 UHID 路径。
 - **批注需要伴生 App**：`draw_line`、`draw_arrow`、`draw_rect`、`draw_circle`、`clear_annotations` 操作的是伴生 App 的全屏批注层。
 
+## 下载文件
+
+当前版本的两个发布文件都放在仓库的 `release/` 文件夹里，GitHub Release 页也附带同样两个文件：
+
+| 文件 | 用途 |
+| --- | --- |
+| `release/DSH-go-Android-Skydive-0.7.2.tgz` | DSH Go 插件 |
+| `release/DSH-Skydive-Mouse-1.5.0.apk` | 伴生 App（可选；批注或没有 Android Shell 时需要） |
+
+下载整个仓库 ZIP 会一并得到 `release/` 下的两个文件；单独下载其中一个文件不会自动带上另一个。只装插件也能用 UHID 光标（需要 Android Shell），但批注要用到伴生 App。
+
 ## 版本与环境
 
 | 项目 | 版本/要求 |
