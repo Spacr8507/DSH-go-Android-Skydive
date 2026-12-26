@@ -1,0 +1,121 @@
+{
+  "name": "local-dsh-go-android-skydive",
+  "version": "0.7.2",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "description": "DSH-go-Android-Skydive: 截图坐标光标操作、scroll 整数坐标修复、按需批注与租约释放；新增 Skydive 使用说明面板。",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "DSH-go-Android-Skydive",
+      "en": "DSH-go-Android-Skydive"
+    },
+    "icon": "computer",
+    "minApp": "2.2.0",
+    "contributes": {
+      "settings.items": [
+        {
+          "id": "skydive-enabled",
+          "group": "phone",
+          "kind": "toggle",
+          "label": {
+            "zh": "Skydive 模式",
+            "en": "Skydive mode"
+          },
+          "subtitle": {
+            "zh": "让 DSH 用手机操控本机",
+            "en": "Let DSH control this phone"
+          },
+          "icon": "computer",
+          "defaultValue": false
+        },
+        {
+          "id": "skydive-console",
+          "group": "phone",
+          "kind": "panel",
+          "label": {
+            "zh": "Skydive 控制台",
+            "en": "Skydive console"
+          },
+          "subtitle": {
+            "zh": "状态、开始方式和说明",
+            "en": "Status, start, and notes"
+          },
+          "icon": "panel",
+          "panel": "skydive"
+        },
+        {
+          "id": "skydive-guide-settings",
+          "group": "phone",
+          "kind": "panel",
+          "label": {
+            "zh": "Skydive 使用说明",
+            "en": "Skydive guide"
+          },
+          "subtitle": {
+            "zh": "截图坐标、scroll、伴生 App 和注意事项",
+            "en": "Screenshot coords, scroll, app notes"
+          },
+          "icon": "book",
+          "panel": "skydive-guide"
+        }
+      ],
+      "panels": [
+        {
+          "id": "skydive",
+          "title": {
+            "zh": "Skydive",
+            "en": "Skydive"
+          },
+          "icon": "computer",
+          "placement": [
+            "features",
+            "session.tab"
+          ],
+          "presentation": "sheet"
+        },
+        {
+          "id": "skydive-guide",
+          "title": {
+            "zh": "Skydive 使用说明",
+            "en": "Skydive guide"
+          },
+          "icon": "book",
+          "placement": [
+            "features",
+            "session.tab"
+          ],
+          "presentation": "sheet"
+        }
+      ],
+      "composer.actions": [
+        {
+          "id": "skydive-start",
+          "label": {
+            "zh": "Skydive",
+            "en": "Skydive"
+          },
+          "icon": "computer"
+        }
+      ]
+    },
+    "capabilities": [
+      "hooks"
+    ]
+  },
+  "files": [
+    "lib/index.js",
+    "assets/dsh-uhid-mouse.jar",
+    "cordis.patch.yml",
+    "README.md"
+  ]
+}

@@ -1,0 +1,49 @@
+# Build output
+build/
+out/
+dist/
+classes/
+*.class
+*.dex
+*.idsig
+*.apk
+*.aab
+*.ap_
+*.tgz
+
+# Signing material: never commit
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Local runtime files and caches
+.dsh/
+bridge.json
+local.properties
+.gradle/
+.gradle.kts/
+.kotlin/
+node_modules/
+.npm/
+npm-debug.log*
+yarn-error.log*
+*.log
+
+# Environment / secrets
+.env
+.env.*
+npm-account-password.txt
+ghwrite-token.txt
+token.txt
+*.token
+*.secret
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
