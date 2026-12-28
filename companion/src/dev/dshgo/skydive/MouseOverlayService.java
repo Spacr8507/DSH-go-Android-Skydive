@@ -12,7 +12,6 @@ import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.os.Build;
-import android.os.CountDownTimer;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -21,6 +20,7 @@ import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.WindowManager;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -32,23 +32,32 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Foreground service that owns one or more small overlay cursor windows.
+ * Every cursor has an id and a colour; the DSH plugin assigns those ids to
+ * Agents. A legacy "default" cursor is kept for old callers.
+ */
 public class MouseOverlayService extends Service {
     public static final int PORT = 39217;
     public static final String CHANNEL_ID = "skydive_mouse";
+    private static final String DEFAULT_MOUSE = "default";
+    private static final int DEFAULT_COLOR = Color.rgb(47, 140, 255);
 
     public static volatile boolean running = false;
     public static volatile String lastError = null;
 
     private WindowManager windowManager;
-    private CursorView cursorView;
-    private WindowManager.LayoutParams layoutParams;
     private AnnotationView annotationView;
     private WindowManager.LayoutParams annotationParams;
     private volatile boolean annotationsShown = false;
+    private volatile boolean shown = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable clearAnnotationsIdle = new Runnable() {
         @Override
@@ -59,14 +68,27 @@ public class MouseOverlayService extends Service {
             hideAnnotationWindowOnMain();
         }
     };
-    private volatile boolean shown = false;
-    private volatile int cursorX = 0;
-    private volatile int cursorY = 0;
+    private final LinkedHashMap<String, CursorState> cursors = new LinkedHashMap<>();
     private volatile int screenW = 0;
     private volatile int screenH = 0;
-    private volatile ValueAnimator cursorAnimator = null;
     private volatile ServerSocket serverSocket = null;
     private volatile boolean serverStopped = false;
+
+    private final class CursorState {
+        final String id;
+        CursorView view;
+        WindowManager.LayoutParams params;
+        boolean shown = false;
+        int x = 0;
+        int y = 0;
+        int color;
+        ValueAnimator animator;
+
+        CursorState(String id, int color) {
+            this.id = id;
+            this.color = color;
+        }
+    }
 
     private int dp(float value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -92,7 +114,11 @@ public class MouseOverlayService extends Service {
             runOnMainSync(new Runnable() {
                 @Override
                 public void run() {
-                    showOverlayOnMain();
+                    int[] size = screenSize();
+                    screenW = size[0];
+                    screenH = size[1];
+                    CursorState first = getOrCreateCursorOnMain(DEFAULT_MOUSE, DEFAULT_COLOR);
+                    showCursorOnMain(first);
                 }
             });
             running = true;
@@ -113,8 +139,6 @@ public class MouseOverlayService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // keep the overlay alive when the app card is swiped away; some
-        // HarmonyOS builds still tear the task down, so reissue the start.
         if (running) {
             try {
                 Intent restart = new Intent(getApplicationContext(), MouseOverlayService.class);
@@ -145,14 +169,9 @@ public class MouseOverlayService extends Service {
             @Override
             public void run() {
                 mainHandler.removeCallbacks(clearAnnotationsIdle);
-                if (cursorAnimator != null) {
-                    cursorAnimator.cancel();
-                    cursorAnimator = null;
+                for (CursorState cursor : new ArrayList<>(cursors.values())) {
+                    removeCursorOnMain(cursor);
                 }
-                if (cursorView != null) {
-                    cursorView.cancelPulse();
-                }
-                hideOverlayOnMain();
                 hideAnnotationWindowOnMain();
             }
         });
@@ -219,22 +238,26 @@ public class MouseOverlayService extends Service {
         return new int[]{metrics.widthPixels, metrics.heightPixels};
     }
 
-    private void showOverlayOnMain() {
-        if (shown) {
-            return;
+    private CursorState getOrCreateCursorOnMain(String id, int color) {
+        String key = id == null || id.trim().isEmpty() ? DEFAULT_MOUSE : id.trim();
+        CursorState cursor = cursors.get(key);
+        if (cursor == null) {
+            cursor = new CursorState(key, color == 0 ? DEFAULT_COLOR : color);
+            cursors.put(key, cursor);
+        } else if (color != 0) {
+            cursor.color = color;
         }
-        int[] size = screenSize();
-        screenW = size[0];
-        screenH = size[1];
-        if (cursorX == 0 && cursorY == 0) {
-            cursorX = screenW / 2;
-            cursorY = screenH / 2;
+        ensureCursorWindowOnMain(cursor);
+        return cursor;
+    }
+
+    private void ensureCursorWindowOnMain(CursorState cursor) {
+        if (cursor.view == null) {
+            cursor.view = new CursorView(this);
         }
-        if (cursorView == null) {
-            cursorView = new CursorView(this);
-        }
-        if (layoutParams == null) {
-            layoutParams = new WindowManager.LayoutParams(
+        cursor.view.setAccentColor(cursor.color);
+        if (cursor.params == null) {
+            cursor.params = new WindowManager.LayoutParams(
                     dp(CursorView.SIZE_DP),
                     dp(CursorView.SIZE_DP),
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -242,32 +265,155 @@ public class MouseOverlayService extends Service {
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT);
-            layoutParams.gravity = Gravity.TOP | Gravity.START;
-        }
-        if (!Settings.canDrawOverlays(this)) {
-            lastError = "悬浮窗权限已被关闭";
-            shown = false;
-            return;
-        }
-        placeCursorOnMain(cursorX, cursorY);
-        try {
-            windowManager.addView(cursorView, layoutParams);
-            shown = true;
-        } catch (Exception e) {
-            lastError = "悬浮鼠标显示失败：" + shortMessage(e);
-            shown = false;
+            cursor.params.gravity = Gravity.TOP | Gravity.START;
         }
     }
 
-    private void hideOverlayOnMain() {
-        if (!shown) {
+    private boolean showCursorOnMain(CursorState cursor) {
+        if (cursor == null) return false;
+        if (!Settings.canDrawOverlays(this)) {
+            lastError = "悬浮窗权限已被关闭";
+            return false;
+        }
+        ensureCursorWindowOnMain(cursor);
+        if (cursor.x == 0 && cursor.y == 0) {
+            int[] size = screenSize();
+            screenW = size[0];
+            screenH = size[1];
+            if (DEFAULT_MOUSE.equals(cursor.id)) {
+                cursor.x = screenW / 2;
+                cursor.y = screenH / 2;
+            } else {
+                int index = 0;
+                for (String id : cursors.keySet()) {
+                    if (id.equals(cursor.id)) break;
+                    index += 1;
+                }
+                cursor.x = Math.max(dp(20), Math.min(screenW - dp(20),
+                        screenW / 2 + (index % 3 - 1) * dp(100)));
+                cursor.y = Math.max(dp(20), Math.min(screenH - dp(20),
+                        screenH / 2 + (index / 3) * dp(100) - dp(40)));
+            }
+        }
+        placeCursorOnMain(cursor, cursor.x, cursor.y);
+        if (!cursor.shown) {
+            try {
+                windowManager.addView(cursor.view, cursor.params);
+                cursor.shown = true;
+            } catch (Exception e) {
+                lastError = "悬浮鼠标显示失败：" + shortMessage(e);
+                cursor.shown = false;
+            }
+        }
+        return cursor.shown;
+    }
+
+    private void hideCursorOnMain(CursorState cursor) {
+        if (cursor == null) return;
+        if (cursor.animator != null) {
+            cursor.animator.cancel();
+            cursor.animator = null;
+        }
+        if (cursor.view != null) cursor.view.cancelPulse();
+        if (cursor.shown && cursor.view != null) {
+            try {
+                windowManager.removeView(cursor.view);
+            } catch (Exception ignored) {
+            }
+        }
+        cursor.shown = false;
+    }
+
+    private void removeCursorOnMain(CursorState cursor) {
+        if (cursor == null) return;
+        hideCursorOnMain(cursor);
+        cursors.remove(cursor.id);
+    }
+
+    private void placeCursorOnMain(CursorState cursor, int x, int y) {
+        if (cursor == null || cursor.params == null) return;
+        cursor.x = x;
+        cursor.y = y;
+        int tip = dp(CursorView.TIP_DP);
+        cursor.params.x = Math.max(0, x - tip);
+        cursor.params.y = Math.max(0, y - tip);
+        if (cursor.shown && cursor.view != null) {
+            try {
+                windowManager.updateViewLayout(cursor.view, cursor.params);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void animateCursorOnMain(final CursorState cursor, int toX, int toY, long duration) {
+        if (cursor == null) return;
+        if (!cursor.shown) showCursorOnMain(cursor);
+        int[] size = screenSize();
+        screenW = size[0];
+        screenH = size[1];
+        final int targetX = clamp(toX, 0, screenW);
+        final int targetY = clamp(toY, 0, screenH);
+        if (cursor.animator != null) {
+            cursor.animator.cancel();
+            cursor.animator = null;
+        }
+        if (duration <= 0) {
+            placeCursorOnMain(cursor, targetX, targetY);
             return;
         }
-        try {
-            windowManager.removeView(cursorView);
-        } catch (Exception ignored) {
+        final int fromX = cursor.x;
+        final int fromY = cursor.y;
+        final ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(duration);
+        animator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                float fraction = (Float) animation.getAnimatedValue();
+                placeCursorOnMain(cursor,
+                        Math.round(fromX + (targetX - fromX) * fraction),
+                        Math.round(fromY + (targetY - fromY) * fraction));
+            }
+        });
+        animator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                placeCursorOnMain(cursor, targetX, targetY);
+                if (cursor.animator == animation) {
+                    cursor.animator = null;
+                }
+            }
+        });
+        cursor.animator = animator;
+        animator.start();
+        shown = true;
+    }
+
+    private void dragCursorOnMain(CursorState cursor, int x, int y, int x2, int y2, long duration) {
+        if (cursor == null) return;
+        if (!cursor.shown) showCursorOnMain(cursor);
+        int[] size = screenSize();
+        screenW = size[0];
+        screenH = size[1];
+        int sx = clamp(x, 0, screenW);
+        int sy = clamp(y, 0, screenH);
+        int ex = clamp(x2, 0, screenW);
+        int ey = clamp(y2, 0, screenH);
+        if (cursor.animator != null) {
+            cursor.animator.cancel();
+            cursor.animator = null;
         }
-        shown = false;
+        placeCursorOnMain(cursor, sx, sy);
+        animateCursorOnMain(cursor, ex, ey, Math.max(100L, Math.min(duration, 2000L)));
+    }
+
+    private int clamp(int value, int min, int max) {
+        if (value < min) return min;
+        if (value > max) return max;
+        return value;
+    }
+
+    private String colorHex(int color) {
+        return String.format(Locale.ROOT, "#%06X", color & 0xFFFFFF);
     }
 
     private void ensureAnnotationWindowOnMain() {
@@ -311,72 +457,6 @@ public class MouseOverlayService extends Service {
         } catch (Exception ignored) {
         }
         annotationsShown = false;
-    }
-
-    private void placeCursorOnMain(int x, int y) {
-        if (layoutParams == null) {
-            return;
-        }
-        cursorX = x;
-        cursorY = y;
-        int tip = dp(CursorView.TIP_DP);
-        layoutParams.x = Math.max(0, x - tip);
-        layoutParams.y = Math.max(0, y - tip);
-        if (shown && cursorView != null) {
-            try {
-                windowManager.updateViewLayout(cursorView, layoutParams);
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
-    private void animateCursorOnMain(int toX, int toY, long duration) {
-        if (!shown) {
-            showOverlayOnMain();
-        }
-        int[] size = screenSize();
-        screenW = size[0];
-        screenH = size[1];
-        final int targetX = clamp(toX, 0, screenW);
-        final int targetY = clamp(toY, 0, screenH);
-        if (cursorAnimator != null) {
-            cursorAnimator.cancel();
-            cursorAnimator = null;
-        }
-        if (duration <= 0) {
-            placeCursorOnMain(targetX, targetY);
-            return;
-        }
-        final int fromX = cursorX;
-        final int fromY = cursorY;
-        final ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
-        animator.setDuration(duration);
-        animator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator animation) {
-                float fraction = (Float) animation.getAnimatedValue();
-                placeCursorOnMain(
-                        Math.round(fromX + (targetX - fromX) * fraction),
-                        Math.round(fromY + (targetY - fromY) * fraction));
-            }
-        });
-        animator.addListener(new AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(Animator animation) {
-                placeCursorOnMain(targetX, targetY);
-                if (cursorAnimator == animation) {
-                    cursorAnimator = null;
-                }
-            }
-        });
-        cursorAnimator = animator;
-        animator.start();
-    }
-
-    private int clamp(int value, int min, int max) {
-        if (value < min) return min;
-        if (value > max) return max;
-        return value;
     }
 
     private void startServer() {
@@ -439,62 +519,178 @@ public class MouseOverlayService extends Service {
         }
     }
 
+    private String requestMouseId(JSONObject request) {
+        String id = request.optString("mouse", "");
+        return id == null || id.trim().isEmpty() ? DEFAULT_MOUSE : id.trim();
+    }
+
     private JSONObject handleCommand(final JSONObject request) throws Exception {
         String cmd = request.optString("cmd", "");
-        JSONObject result = new JSONObject();
+        final String mouseId = requestMouseId(request);
+        final int color = parseColor(request.optString("color", ""));
+        final JSONObject result = new JSONObject();
         if ("ping".equals(cmd)) {
             result.put("ok", true);
-            result.put("version", 1);
+            result.put("version", 2);
             result.put("running", true);
+            result.put("count", cursors.size());
             return result;
         }
         if ("status".equals(cmd)) {
-            result.put("ok", true);
-            result.put("running", true);
-            result.put("visible", shown);
-            result.put("x", cursorX);
-            result.put("y", cursorY);
-            result.put("width", screenW);
-            result.put("height", screenH);
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        CursorState cursor = cursors.get(mouseId);
+                        result.put("ok", true);
+                        result.put("running", true);
+                        result.put("width", screenW);
+                        result.put("height", screenH);
+                        result.put("count", cursors.size());
+                        result.put("id", cursor == null ? mouseId : cursor.id);
+                        result.put("visible", cursor != null && cursor.shown);
+                        result.put("x", cursor == null ? 0 : cursor.x);
+                        result.put("y", cursor == null ? 0 : cursor.y);
+                        result.put("color", cursor == null ? null : colorHex(cursor.color));
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
+                }
+            });
+            return result;
+        }
+        if ("list".equals(cmd)) {
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        JSONArray mice = new JSONArray();
+                        for (CursorState cursor : cursors.values()) {
+                            JSONObject item = new JSONObject();
+                            item.put("id", cursor.id);
+                            item.put("color", colorHex(cursor.color));
+                            item.put("visible", cursor.shown);
+                            item.put("x", cursor.x);
+                            item.put("y", cursor.y);
+                            mice.put(item);
+                        }
+                        result.put("ok", true);
+                        result.put("width", screenW);
+                        result.put("height", screenH);
+                        result.put("count", cursors.size());
+                        result.put("mice", mice);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
+                }
+            });
+            return result;
+        }
+        if ("create".equals(cmd)) {
+            final boolean alsoShow = request.optBoolean("show", false);
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    CursorState cursor = getOrCreateCursorOnMain(mouseId, color);
+                    if (alsoShow) showCursorOnMain(cursor);
+                    try {
+                        result.put("ok", true);
+                        result.put("id", cursor.id);
+                        result.put("color", colorHex(cursor.color));
+                        result.put("visible", cursor.shown);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
+                }
+            });
+            return result;
+        }
+        if ("remove".equals(cmd)) {
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    CursorState cursor = cursors.get(mouseId);
+                    removeCursorOnMain(cursor);
+                    try {
+                        result.put("ok", true);
+                        result.put("count", cursors.size());
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
+                }
+            });
             return result;
         }
         if ("show".equals(cmd)) {
             runOnMainSync(new Runnable() {
                 @Override
                 public void run() {
-                    showOverlayOnMain();
+                    CursorState cursor = getOrCreateCursorOnMain(mouseId, color);
+                    boolean visible = showCursorOnMain(cursor);
+                    try {
+                        result.put("ok", visible);
+                        result.put("visible", visible);
+                        if (!visible) result.put("error", lastError == null ? "overlay not visible" : lastError);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
                 }
             });
-            result.put("ok", shown);
-            if (!shown) result.put("error", lastError == null ? "overlay not visible" : lastError);
-            result.put("visible", shown);
             return result;
         }
         if ("hide".equals(cmd)) {
             runOnMainSync(new Runnable() {
                 @Override
                 public void run() {
-                    hideOverlayOnMain();
+                    CursorState cursor = cursors.get(mouseId);
+                    hideCursorOnMain(cursor);
+                    try {
+                        result.put("ok", true);
+                        result.put("visible", cursor != null && cursor.shown);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
                 }
             });
-            result.put("ok", true);
-            result.put("visible", shown);
+            return result;
+        }
+        if ("hide_all".equals(cmd)) {
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    for (CursorState cursor : cursors.values()) {
+                        hideCursorOnMain(cursor);
+                    }
+                    try {
+                        result.put("ok", true);
+                        result.put("visible", false);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
+                }
+            });
             return result;
         }
         if ("move".equals(cmd)) {
             final int x = request.getInt("x");
             final int y = request.getInt("y");
-            final long duration = request.optLong("duration_ms", 120L);
+            final long duration = Math.max(0L, Math.min(2000L, request.optLong("duration_ms", 120L)));
             runOnMainSync(new Runnable() {
                 @Override
                 public void run() {
-                    animateCursorOnMain(x, y, Math.max(0L, Math.min(duration, 2000L)));
+                    CursorState cursor = getOrCreateCursorOnMain(mouseId, color);
+                    animateCursorOnMain(cursor, x, y, duration);
+                    try {
+                        result.put("ok", cursor.shown);
+                        result.put("visible", cursor.shown);
+                        result.put("x", cursor.x);
+                        result.put("y", cursor.y);
+                        if (!cursor.shown) result.put("error", lastError == null ? "overlay not visible" : lastError);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
                 }
             });
-            result.put("ok", shown);
-            if (!shown) result.put("error", lastError == null ? "overlay not visible" : lastError);
-            result.put("x", Math.max(0, Math.min(x, screenW)));
-            result.put("y", Math.max(0, Math.min(y, screenH)));
             return result;
         }
         if ("drag".equals(cmd)) {
@@ -502,32 +698,23 @@ public class MouseOverlayService extends Service {
             final int y = request.getInt("y");
             final int x2 = request.getInt("x2");
             final int y2 = request.getInt("y2");
-            final long duration = request.optLong("duration_ms", 400L);
+            final long duration = Math.max(100L, Math.min(2000L, request.optLong("duration_ms", 400L)));
             runOnMainSync(new Runnable() {
                 @Override
                 public void run() {
-                    if (!shown) {
-                        showOverlayOnMain();
+                    CursorState cursor = getOrCreateCursorOnMain(mouseId, color);
+                    dragCursorOnMain(cursor, x, y, x2, y2, duration);
+                    try {
+                        result.put("ok", cursor.shown);
+                        result.put("visible", cursor.shown);
+                        result.put("x2", x2);
+                        result.put("y2", y2);
+                        if (!cursor.shown) result.put("error", lastError == null ? "overlay not visible" : lastError);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
                     }
-                    int[] size = screenSize();
-                    screenW = size[0];
-                    screenH = size[1];
-                    int sx = clamp(x, 0, screenW);
-                    int sy = clamp(y, 0, screenH);
-                    int ex = clamp(x2, 0, screenW);
-                    int ey = clamp(y2, 0, screenH);
-                    if (cursorAnimator != null) {
-                        cursorAnimator.cancel();
-                        cursorAnimator = null;
-                    }
-                    placeCursorOnMain(sx, sy);
-                    animateCursorOnMain(ex, ey, Math.max(100L, Math.min(duration, 2000L)));
                 }
             });
-            result.put("ok", shown);
-            if (!shown) result.put("error", lastError == null ? "overlay not visible" : lastError);
-            result.put("x2", x2);
-            result.put("y2", y2);
             return result;
         }
         if ("pulse".equals(cmd)) {
@@ -535,16 +722,18 @@ public class MouseOverlayService extends Service {
             runOnMainSync(new Runnable() {
                 @Override
                 public void run() {
-                    if (!shown) {
-                        showOverlayOnMain();
-                    }
-                    if (cursorView != null) {
-                        cursorView.pulse(right);
+                    CursorState cursor = getOrCreateCursorOnMain(mouseId, color);
+                    if (!cursor.shown) showCursorOnMain(cursor);
+                    if (cursor.view != null) cursor.view.pulse(right);
+                    try {
+                        result.put("ok", cursor.shown);
+                        result.put("visible", cursor.shown);
+                        if (!cursor.shown) result.put("error", lastError == null ? "overlay not visible" : lastError);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
                     }
                 }
             });
-            result.put("ok", shown);
-            if (!shown) result.put("error", lastError == null ? "overlay not visible" : lastError);
             return result;
         }
         if ("draw_line".equals(cmd) || "draw_arrow".equals(cmd)
@@ -552,7 +741,7 @@ public class MouseOverlayService extends Service {
             final String command = cmd;
             final int x = request.getInt("x");
             final int y = request.getInt("y");
-            final int color = parseColor(request.optString("color", ""));
+            final int drawColor = parseColor(request.optString("color", ""));
             final float width = (float) Math.max(1.0, Math.min(40.0, request.optDouble("width", 6.0)));
             final int x2 = request.optInt("x2", 0);
             final int y2 = request.optInt("y2", 0);
@@ -563,17 +752,14 @@ public class MouseOverlayService extends Service {
                     ensureAnnotationWindowOnMain();
                     if (annotationView == null) return;
                     if ("draw_line".equals(command)) {
-                        annotationView.addLine(x, y, x2, y2, color, width);
+                        annotationView.addLine(x, y, x2, y2, drawColor, width);
                     } else if ("draw_arrow".equals(command)) {
-                        annotationView.addArrow(x, y, x2, y2, color, width);
+                        annotationView.addArrow(x, y, x2, y2, drawColor, width);
                     } else if ("draw_rect".equals(command)) {
-                        annotationView.addRect(x, y, x2, y2, color, width);
+                        annotationView.addRect(x, y, x2, y2, drawColor, width);
                     } else {
-                        annotationView.addCircle(x, y, radius, color, width);
+                        annotationView.addCircle(x, y, radius, drawColor, width);
                     }
-                    // A full-screen transparent layer can be interpreted as an
-                    // obstruction by some HarmonyOS builds. Keep it only while
-                    // annotations are actually being shown, then reclaim it.
                     mainHandler.removeCallbacks(clearAnnotationsIdle);
                     mainHandler.postDelayed(clearAnnotationsIdle, 30_000L);
                 }
@@ -603,7 +789,7 @@ public class MouseOverlayService extends Service {
 
     private int parseColor(String raw) {
         final String value = raw == null ? "" : raw.trim();
-        if (value.isEmpty()) return Color.rgb(47, 140, 255);
+        if (value.isEmpty()) return DEFAULT_COLOR;
         final String lower = value.toLowerCase(Locale.ROOT);
         if ("red".equals(lower)) return Color.rgb(255, 59, 48);
         if ("green".equals(lower)) return Color.rgb(52, 199, 89);
@@ -611,11 +797,11 @@ public class MouseOverlayService extends Service {
         if ("orange".equals(lower)) return Color.rgb(255, 149, 0);
         if ("white".equals(lower)) return Color.WHITE;
         if ("black".equals(lower)) return Color.BLACK;
-        if ("blue".equals(lower)) return Color.rgb(47, 140, 255);
+        if ("blue".equals(lower)) return DEFAULT_COLOR;
         try {
             return Color.parseColor(value);
         } catch (Exception ignored) {
-            return Color.rgb(47, 140, 255);
+            return DEFAULT_COLOR;
         }
     }
 

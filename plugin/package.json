@@ -1,10 +1,10 @@
 {
   "name": "local-dsh-go-android-skydive",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
-  "description": "DSH-go-Android-Skydive: 截图坐标光标操作、scroll 整数坐标修复、按需批注与租约释放；新增 Skydive 使用说明面板。",
+  "description": "DSH-go-Android-Skydive: 按 Agent 支持最多 5 个彩色鼠标（new_mouse/list_mice/remove_mouse），截图坐标操作，按需批注与租约释放。",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

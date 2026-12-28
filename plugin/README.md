@@ -79,3 +79,15 @@ dsh plugin --profile web add ~/.dsh/dsh-go/plugins/local-dsh-go-android-skydive
 ### scroll 目标提示
 
 scroll 需要在真正可滚动的列表页验证（B站主界面、设置列表等）；桌面壁纸/伙伴小屋桌面页、DSH Go 自身界面、悬浮小窗可能不响应滚动，这不能作为注入失败的证据。
+
+
+## 多鼠标（按 Agent）
+
+每个 Agent（包括子 Agent）可拥有最多 5 个鼠标，通过 `skydive_mouse` 管理：
+
+- `new_mouse`：创建鼠标，可传 `color`（`#RRGGBB`，如 `#000000`）和自定义 `mouse_id`；不传颜色会自动分配不同颜色。第一个 Agent 的鼠标会认领伴生 App 的默认光标。
+- `list_mice`：查看本 Agent 的 mouse_id、颜色、可见性和位置。
+- `remove_mouse`：按 `mouse_id` 移除。
+- `show`/`hide`/`move`/`click`/`drag`/`scroll` 都可带 `mouse_id`；不传时使用本 Agent 的默认鼠标；`show`/`hide` 不传 id 时作用于本 Agent 的全部鼠标。
+
+鼠标颜色由伴生 App 的光标主体显示。多鼠标和颜色依赖 DSH Skydive Mouse 伴生 App（1.6.0+）；UHID 系统鼠标只提供单鼠标兜底。不同子 Agent 可使用不同颜色；子 Agent 的 turn 结束只会隐藏它自己的鼠标。

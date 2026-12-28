@@ -29,6 +29,7 @@ public class CursorView extends View {
     private final Path arrow = new Path();
     private final Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint body = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private int accent = ACCENT;
     private final Paint ripple = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private float pulse = 0f;
@@ -59,7 +60,7 @@ public class CursorView extends View {
         edge.setShadowLayer(5f * density, 0f, 2f * density, 0x4D000000);
 
         body.setPathEffect(round);
-        body.setColor(ACCENT);
+        body.setColor(accent);
 
         ripple.setStyle(Paint.Style.STROKE);
         ripple.setStrokeWidth(2.4f * density);
@@ -76,13 +77,18 @@ public class CursorView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         if (pulse > 0f) {
-            final int color = rightPulse ? RIGHT_ACCENT : ACCENT;
-            ripple.setColor(color);
+            ripple.setColor(accent);
             ripple.setAlpha(Math.round((1f - pulse) * 190f));
             canvas.drawCircle(tipX, tipY, dp(5) + pulse * dp(21), ripple);
         }
         canvas.drawPath(arrow, edge);
         canvas.drawPath(arrow, body);
+    }
+
+    public void setAccentColor(int color) {
+        accent = Color.rgb(Color.red(color), Color.green(color), Color.blue(color));
+        body.setColor(accent);
+        invalidate();
     }
 
     public void pulse(boolean right) {

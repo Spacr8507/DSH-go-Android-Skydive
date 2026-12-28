@@ -25,6 +25,8 @@ const RULES = [
   '当用户明确要求操作这台手机时，先读屏，再用 DSH Go 的手机操控工具和 skydive_mouse 工具行动。',
   '需要鼠标动作时用 skydive_mouse。第一次使用会通过 DSH Go 的 Android Shell 启动一个 UHID 系统鼠标（会弹一次 Android Shell 确认）；Android Shell 没开时它会退回伴生 App 并说明。',
   '调用 skydive_mouse 的 click/drag/scroll 前，先用 mcp__phone__screen(image:true) 拿一张当前截图，把屏幕号 observation、image_width、image_height 和截图坐标一起传给 skydive_mouse。截图坐标通常如 1300×854，不是物理屏 2800×1840；每换一屏都要重新读屏。DSH Go 自己的界面不给截图，先在桌面或普通 App 上操作。move 和画批注使用物理屏幕像素。',
+  '一个 Agent 最多拥有 5 个鼠标：用 skydive_mouse 的 new_mouse 创建（可传 color 如 #000000 和自定义 mouse_id），用 list_mice 查看、remove_mouse 移除。之后在 show/hide/move/click/drag/scroll 里传 mouse_id；不同子 Agent 用不同颜色。move/click/drag/scroll 不传 mouse_id 时用本 Agent 默认鼠标；show/hide 不传时作用于本 Agent 全部鼠标。',
+  '多鼠标和颜色需要 DSH Skydive Mouse 伴生 App；只有 UHID 系统鼠标时只能单鼠标、没有颜色。',
   '需要在屏幕上圈画或指点时，用 skydive_mouse 的 draw_line、draw_arrow、draw_rect、draw_circle 动作（坐标用屏幕像素）；用 clear_annotations 清除。批注需要 DSH Skydive Mouse 伴生 App 运行，且会留在屏幕上直到清除。',
   '实际点击、长按和滑动仍由 DSH Go 手机操控工具执行，会走手机操控确认；不要绕过确认，也不要用未受控的捷径代替。',
   '遇到登录、验证码、支付、发送、删除、系统设置或你不确定的步骤，停下让用户确认或交给用户处理。',
@@ -306,23 +308,10 @@ async function startUhid(exec) {
 }
 
 async function ensureMouse(exec, options = {}) {
-  if (await uhidPing()) return { kind: 'uhid' }
   if (await mouseRunning()) return { kind: 'companion' }
+  if (await uhidPing()) return { kind: 'uhid' }
   if (options.start !== false) {
-    // The companion App can be launched invisibly through its dshskydive://start
-    // deep link if HarmonyOS killed it. It starts the foreground service and
-    // finishes immediately, so the task the Agent was looking at comes back.
-    try {
-      const opened = await callPhoneTool('open', { url: 'dshskydive://start' }, exec)
-      if (!opened.isError) {
-        for (let attempt = 0; attempt < 24; attempt += 1) {
-          if (await mouseRunning()) return { kind: 'companion' }
-          await sleep(150)
-        }
-      }
-    } catch {
-      // No deep-link handler (older companion APK) or no phone bridge.
-    }
+    if (await startCompanionApp(exec)) return { kind: 'companion' }
     const started = await startUhid(exec)
     if (started.ok) return { kind: 'uhid' }
     return {
@@ -330,7 +319,6 @@ async function ensureMouse(exec, options = {}) {
       message: `${started.message} 如果不想使用 Android Shell，请安装并打开 DSH Skydive Mouse 伴生 App。`,
     }
   }
-  if (await mouseRunning()) return { kind: 'companion' }
   return {
     kind: null,
     message: '没有可用的虚拟鼠标。请在 设置 › 手机操控 › Android Shell 开启后重试；或启动 DSH Skydive Mouse 伴生 App。',
@@ -414,6 +402,200 @@ function scaleImagePoint(point, imageWidth, imageHeight, physical) {
   return {
     x: Math.max(0, Math.min(physical.width - 1, Math.round(point.x * physical.width / imageWidth))),
     y: Math.max(0, Math.min(physical.height - 1, Math.round(point.y * physical.height / imageHeight))),
+  }
+}
+
+function ownerKeyOf(exec) {
+  return String(exec?.agent?.id ?? exec?.phoneCaller?.sessionId ?? 'unknown')
+}
+
+function ownerMouseState(owner) {
+  let state = agentMice.get(owner)
+  if (!state) {
+    state = { mice: new Map(), defaultId: null }
+    agentMice.set(owner, state)
+  }
+  return state
+}
+
+function parseMouseColor(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : ''
+  if (!value) return { value: null }
+  if (/^#[0-9a-fA-F]{6}$/.test(value)) return { value: value.toUpperCase() }
+  const names = {
+    red: '#FF3B30',
+    green: '#34C759',
+    yellow: '#FFCC00',
+    orange: '#FF9500',
+    blue: '#2F8CFF',
+    white: '#FFFFFF',
+    black: '#000000',
+  }
+  const named = names[value.toLowerCase()]
+  if (named) return { value: named }
+  return { error: '颜色必须是 #RRGGBB（如 #000000）或 red/green/yellow/orange/blue/white/black。' }
+}
+
+function autoMouseColor(owner) {
+  const used = new Set()
+  for (const state of agentMice.values()) {
+    for (const mouse of state.mice.values()) used.add(String(mouse.color).toUpperCase())
+  }
+  for (const color of MOUSE_COLOR_PALETTE) {
+    if (!used.has(color)) return color
+  }
+  return MOUSE_COLOR_PALETTE[ownerMouseState(owner).mice.size % MOUSE_COLOR_PALETTE.length]
+}
+
+function nextMouseId(state) {
+  for (let i = 1; i <= MAX_MICE_PER_AGENT; i += 1) {
+    if (!state.mice.has(`m${i}`)) return `m${i}`
+  }
+  return null
+}
+
+async function startCompanionApp(exec) {
+  if (await mouseRunning()) return true
+  try {
+    const opened = await callPhoneTool('open', { url: 'dshskydive://start' }, exec)
+    if (opened.isError) return false
+  } catch {
+    return false
+  }
+  for (let attempt = 0; attempt < 24; attempt += 1) {
+    if (await mouseRunning()) return true
+    await sleep(150)
+  }
+  return false
+}
+
+async function ensureCompanionApp(exec) {
+  if (await mouseRunning()) return true
+  return await startCompanionApp(exec)
+}
+
+async function ensureMouseForOwner(exec, owner, requestedId) {
+  const state = agentMice.get(owner)
+  if (requestedId || (state && state.mice.size > 0)) {
+    if (!(await ensureCompanionApp(exec))) {
+      return { kind: null, message: '本 Agent 的彩色鼠标需要 DSH Skydive Mouse 伴生 App 运行。' }
+    }
+    return { kind: 'companion' }
+  }
+  return await ensureMouse(exec, { start: true })
+}
+
+async function createAgentMouse(exec, owner, args) {
+  const state = ownerMouseState(owner)
+  if (state.mice.size >= MAX_MICE_PER_AGENT) {
+    return { error: `每个 Agent 最多 ${MAX_MICE_PER_AGENT} 个鼠标；本 Agent 已满。` }
+  }
+  let localId = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+  if (localId) {
+    if (!/^[A-Za-z0-9_.-]{1,32}$/.test(localId)) {
+      return { error: 'mouse_id 只能包含字母、数字、_ . -，长度 1–32。' }
+    }
+    if (state.mice.has(localId)) return { error: `本 Agent 已有 mouse_id「${localId}」。` }
+  } else {
+    localId = nextMouseId(state)
+    if (!localId) return { error: `每个 Agent 最多 ${MAX_MICE_PER_AGENT} 个鼠标。` }
+  }
+  const parsedColor = parseMouseColor(args?.color)
+  if (parsedColor.error) return { error: parsedColor.error }
+  const color = parsedColor.value || autoMouseColor(owner)
+  if (!(await ensureCompanionApp(exec))) {
+    return { error: '多鼠标和颜色需要 DSH Skydive Mouse 伴生 App 运行。' }
+  }
+  let companionId
+  if (legacyDefaultOwner === null) {
+    companionId = 'default'
+    try {
+      const created = await mouseRequest({ cmd: 'create', mouse: companionId, color }, { timeoutMs: 1800 })
+      if (created?.ok !== true) return { error: created?.error || '伴生 App 创建默认鼠标失败。' }
+      const shown = await mouseRequest({ cmd: 'show', mouse: companionId }, { timeoutMs: 1500 })
+      if (shown?.ok !== true) return { error: shown?.error || '伴生 App 显示默认鼠标失败。' }
+      legacyDefaultOwner = owner
+    } catch (error) {
+      return { error: `伴生 App 创建鼠标失败：${shortError(error)}` }
+    }
+  } else {
+    companionId = `sd:${owner}:${localId}`
+    try {
+      const created = await mouseRequest({ cmd: 'create', mouse: companionId, color }, { timeoutMs: 1800 })
+      if (created?.ok !== true) return { error: created?.error || '伴生 App 创建鼠标失败。' }
+      const shown = await mouseRequest({ cmd: 'show', mouse: companionId }, { timeoutMs: 1500 })
+      if (shown?.ok !== true) return { error: shown?.error || '伴生 App 显示鼠标失败。' }
+    } catch (error) {
+      return { error: `伴生 App 创建鼠标失败：${shortError(error)}` }
+    }
+  }
+  const record = { localId, companionId, color }
+  state.mice.set(localId, record)
+  if (!state.defaultId) state.defaultId = localId
+  return { record, state }
+}
+
+async function resolveAgentMouse(exec, args) {
+  const owner = ownerKeyOf(exec)
+  const state = ownerMouseState(owner)
+  const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+  if (requested) {
+    const record = state.mice.get(requested)
+    if (!record) {
+      return { error: `本 Agent 没有 mouse_id「${requested}」；先 new_mouse 创建，或 list_mice 查看。` }
+    }
+    return { owner, state, record }
+  }
+  if (state.defaultId && state.mice.has(state.defaultId)) {
+    return { owner, state, record: state.mice.get(state.defaultId) }
+  }
+  if (state.mice.size > 0) {
+    const [id, record] = state.mice.entries().next().value
+    state.defaultId = id
+    return { owner, state, record }
+  }
+  const created = await createAgentMouse(exec, owner, {})
+  if (created.error) return { error: created.error }
+  return { owner, state: created.state, record: created.record }
+}
+
+async function hideOwnerMice(owner) {
+  const state = agentMice.get(owner)
+  if (state && state.mice.size > 0) {
+    for (const record of state.mice.values()) {
+      try {
+        await mouseRequest({ cmd: 'hide', mouse: record.companionId }, { timeoutMs: 800 })
+      } catch {
+        // A missing companion is not a failure here.
+      }
+    }
+    return
+  }
+  if (legacyDefaultOwner === null) {
+    try {
+      await mouseRequest({ cmd: 'hide' }, { timeoutMs: 800 })
+    } catch {
+      // No companion running.
+    }
+  }
+}
+
+async function cleanupStaleCompanionMice() {
+  if (!(await mouseRunning())) return
+  try {
+    const listing = await mouseRequest({ cmd: 'list' }, { timeoutMs: 1200 })
+    const mice = Array.isArray(listing?.mice) ? listing.mice : []
+    for (const item of mice) {
+      if (typeof item?.id === 'string' && item.id.startsWith('sd:')) {
+        try {
+          await mouseRequest({ cmd: 'remove', mouse: item.id }, { timeoutMs: 1200 })
+        } catch {
+          // Ignore a cursor that was already removed.
+        }
+      }
+    }
+  } catch {
+    // Older companion builds do not support list.
   }
 }
 
@@ -586,6 +768,17 @@ async function openPhoneBridge(signal, connectTimeoutMs = 4000, initTimeoutMs = 
 // hook can release them; without this a direct relay connection can hold the
 // screen lease until the engine restarts (DSH Go issue #846).
 const activePhoneRuns = new Map()
+
+// One Agent may own up to five coloured companion cursors. The legacy shared
+// "default" cursor is claimed by the first Agent that creates a mouse, so a
+// fresh install does not leave an extra unowned cursor on the screen.
+const agentMice = new Map()
+let legacyDefaultOwner = null
+const MAX_MICE_PER_AGENT = 5
+const MOUSE_COLOR_PALETTE = [
+  '#2F8CFF', '#FF9500', '#34C759', '#AF52DE', '#FF3B30',
+  '#00C7BE', '#FFCC00', '#FF2D55', '#5856D6', '#A2845E',
+]
 
 function rememberPhoneRun(exec) {
   if (!exec?.phoneCaller?.sessionId || !exec?.phoneCaller?.runId) return
@@ -771,6 +964,12 @@ function guideView(zh) {
               ? '当前已验证的是 DSH Skydive Mouse 伴生 App 路径。它有前台服务；被系统杀掉时插件会尝试用 dshskydive://start 自动拉起（1.5.0+ 可避免旧主界面跳出）。'
               : 'The verified path uses the DSH Skydive Mouse companion app. It runs a foreground service; if the system kills it, the plugin tries dshskydive://start (1.5.0+ avoids bringing an old task forward).',
           },
+          {
+            title: zh ? '7. 多鼠标与颜色' : '7. Multiple mice and colours',
+            subtitle: zh
+              ? '每个 Agent 最多 5 个彩色鼠标：new_mouse 创建（可带 color 如 #000000、自定义 mouse_id），list_mice 查看，remove_mouse 移除；动作里传 mouse_id。不同子 Agent 可各用不同颜色；move/click/drag/scroll 不传时用本 Agent 默认鼠标，show/hide 不传时作用于本 Agent 全部鼠标。'
+              : 'Each Agent can own up to 5 coloured cursors: create with new_mouse (optional color such as #000000 and mouse_id), inspect with list_mice, release with remove_mouse, and pass mouse_id to actions. Subagents can use different colours; omitting mouse_id uses the Agent\'s default mouse for move/click/drag/scroll and all its mice for show/hide.',
+          },
         ],
       },
       {
@@ -787,19 +986,20 @@ function guideView(zh) {
 function mouseTool(isEnabled) {
   return {
     name: 'skydive_mouse',
-    description: '在 DSH Skydive 模式下操作本机：移动系统可见的鼠标光标，执行左键、右键（长按）、拖动和滚动，并在屏幕上画线段、箭头、矩形、圆圈或清除批注。优先使用 DSH Go 的 Android Shell 启动 UHID 系统鼠标（首次会弹一次 Android Shell 确认）；Android Shell 不可用时才尝试 DSH Skydive Mouse 伴生 App。click/drag/scroll 前必须先调用 mcp__phone__screen(image:true) 取一张模型实际收到的截图，然后把屏幕号、image_width、image_height 和截图坐标一起传入；DSH Go 自身界面不给截图，先在桌面或普通 App 上操作。真实输入仍通过 DSH Go 手机操控执行，会走确认。move 和画批注使用物理屏幕像素。',
+    description: '在 DSH Skydive 模式下操作本机：移动系统可见的鼠标光标，执行左键、右键（长按）、拖动和滚动，并在屏幕上画线段、箭头、矩形、圆圈或清除批注。每个 Agent 可用 new_mouse 拥有最多 5 个不同颜色的鼠标，用 mouse_id 指定；不同子 Agent 可选择不同 #RRGGBB 颜色。click/drag/scroll 前必须先调用 mcp__phone__screen(image:true) 取一张模型实际收到的截图，然后把屏幕号、image_width、image_height 和截图坐标一起传入；DSH Go 自身界面不给截图，先在桌面或普通 App 上操作。真实输入仍通过 DSH Go 手机操控执行，会走确认。move 和画批注使用物理屏幕像素。',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'show', 'hide', 'move', 'click', 'drag', 'scroll', 'draw_line', 'draw_arrow', 'draw_rect', 'draw_circle', 'clear_annotations'],
-          description: '动作：status/show/hide 管理可见光标；move 只移动；click 用 button 选左/右键；drag 从 x,y 滑到 x2,y2；scroll 按 direction 滚动；draw_line/arrow 从 x,y 到 x2,y2；draw_rect 画圆角矩形；draw_circle 以 x,y 为圆心、radius 为半径；clear_annotations 清除批注。',
+          enum: ['status', 'show', 'hide', 'move', 'click', 'drag', 'scroll', 'new_mouse', 'list_mice', 'remove_mouse', 'draw_line', 'draw_arrow', 'draw_rect', 'draw_circle', 'clear_annotations'],
+          description: '动作：status/show/hide 管理可见光标；move 只移动；click 用 button 选左/右键；drag 从 x,y 滑到 x2,y2；scroll 按 direction 滚动；new_mouse 为本 Agent 创建彩色鼠标；list_mice 查看；remove_mouse 移除；draw_line/arrow 从 x,y 到 x2,y2；draw_rect 画圆角矩形；draw_circle 以 x,y 为圆心、radius 为半径；clear_annotations 清除批注。',
         },
         x: { type: 'integer', description: 'x 坐标。click/drag/scroll 用最新的 mcp__phone__screen(image:true) 截图坐标（如 1300×854）；move 和画批注用物理屏幕像素。' },
         y: { type: 'integer', description: 'y 坐标。click/drag/scroll 用截图坐标；move 和画批注用物理屏幕像素。' },
         x2: { type: 'integer', description: 'drag 的终点 x 坐标（截图坐标）。' },
         y2: { type: 'integer', description: 'drag 的终点 y 坐标（截图坐标）。' },
+        mouse_id: { type: 'string', description: '可选/新建时可选。已有鼠标的本 Agent 内 id；new_mouse 可自定义 id；不传操作使用本 Agent 默认鼠标。' },
         observation: { type: 'string', description: 'click/drag/scroll 必填。最近一次 mcp__phone__screen(image:true) 返回的屏幕号；换屏后要重新读屏拿新的。' },
         image_width: { type: 'integer', description: 'click/drag/scroll 必填。手机工具返回的截图宽度（如 1300）。' },
         image_height: { type: 'integer', description: 'click/drag/scroll 必填。手机工具返回的截图高度（如 854）。' },
@@ -808,7 +1008,7 @@ function mouseTool(isEnabled) {
         amount: { type: 'integer', description: 'scroll 的幅度，1-3，默认 1。' },
         duration_ms: { type: 'integer', description: 'drag 用时，100-2000 毫秒，默认 400。' },
         radius: { type: 'integer', description: 'draw_circle 用，圆的半径（屏幕像素）。' },
-        color: { type: 'string', description: '批注颜色，可选 red/green/yellow/orange/blue/white/black 或 #RRGGBB。默认蓝色。' },
+        color: { type: 'string', description: 'new_mouse 的鼠标颜色或批注颜色，可选 red/green/yellow/orange/blue/white/black 或 #RRGGBB（如 #000000）。' },
         width: { type: 'integer', description: '批注线宽，1-40，默认 6。' },
       },
       required: ['action'],
@@ -845,6 +1045,17 @@ function mouseTool(isEnabled) {
       const signal = exec.signal
       try {
         if (action === 'status') {
+          try {
+            const status = await mouseRequest({ cmd: 'status' }, { timeoutMs: 1200, signal })
+            const state = agentMice.get(ownerKeyOf(exec))
+            const mine = state ? `本 Agent 有 ${state.mice.size} 个鼠标（用 list_mice 查看）。` : ''
+            return {
+              ok: true,
+              message: `伴生悬浮鼠标运行中：可见=${status.visible === true}，位置 (${status.x}, ${status.y})，屏幕 ${status.width}×${status.height}。${mine}`.trim(),
+            }
+          } catch {
+            // Fall back to the legacy UHID mouse.
+          }
           const uhid = await uhidStatus()
           if (uhid) {
             return {
@@ -852,39 +1063,136 @@ function mouseTool(isEnabled) {
               message: `UHID 系统鼠标运行中：可见=${uhid.visible}，位置 (${uhid.x}, ${uhid.y})，屏幕 ${uhid.width}×${uhid.height}。`,
             }
           }
-          try {
-            const status = await mouseRequest({ cmd: 'status' }, { timeoutMs: 1200, signal })
-            return {
-              ok: true,
-              message: `伴生悬浮鼠标运行中：可见=${status.visible === true}，位置 (${status.x}, ${status.y})，屏幕 ${status.width}×${status.height}。`,
-            }
-          } catch {
-            return fail('没有运行中的虚拟鼠标。请在 设置 › 手机操控 › Android Shell 开启后重试；或启动 DSH Skydive Mouse 伴生 App。')
+          return fail('没有运行中的虚拟鼠标。请在 设置 › 手机操控 › Android Shell 开启后重试；或启动 DSH Skydive Mouse 伴生 App。')
+        }
+
+        if (action === 'new_mouse') {
+          const owner = ownerKeyOf(exec)
+          const created = await createAgentMouse(exec, owner, args)
+          if (created.error) return fail(created.error)
+          return {
+            ok: true,
+            message: `已创建鼠标 mouse_id=${created.record.localId}，颜色 ${created.record.color}（本 Agent ${created.state.mice.size}/${MAX_MICE_PER_AGENT}）。`,
           }
+        }
+
+        if (action === 'list_mice') {
+          const owner = ownerKeyOf(exec)
+          const state = agentMice.get(owner)
+          if (!state || state.mice.size === 0) {
+            return { ok: true, message: '本 Agent 还没有鼠标；可用 new_mouse 创建，最多 5 个。' }
+          }
+          let companionMice = []
+          try {
+            const listing = await mouseRequest({ cmd: 'list' }, { timeoutMs: 1200 })
+            companionMice = Array.isArray(listing?.mice) ? listing.mice : []
+          } catch {
+            // The companion may be stopped; still list the local records.
+          }
+          const byId = new Map(companionMice.map((item) => [item.id, item]))
+          const lines = []
+          for (const record of state.mice.values()) {
+            const live = byId.get(record.companionId)
+            const marker = record.localId === state.defaultId ? ' [默认]' : ''
+            const liveText = live
+              ? ` ${live.visible ? '可见' : '隐藏'} (${live.x}, ${live.y})`
+              : ' 伴生 App 未报告'
+            lines.push(`- ${record.localId} ${record.color}${marker}${liveText}`)
+          }
+          return {
+            ok: true,
+            message: `本 Agent 的鼠标（${state.mice.size}/${MAX_MICE_PER_AGENT}）：\n${lines.join('\n')}`,
+          }
+        }
+
+        if (action === 'remove_mouse') {
+          const owner = ownerKeyOf(exec)
+          const state = agentMice.get(owner)
+          if (!state || state.mice.size === 0) {
+            return { ok: true, message: '本 Agent 没有鼠标。' }
+          }
+          const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+          if (!requested) return fail('remove_mouse 需要 mouse_id。')
+          const record = state.mice.get(requested)
+          if (!record) return fail(`本 Agent 没有 mouse_id「${requested}」。`)
+          try {
+            await mouseRequest({ cmd: 'remove', mouse: record.companionId }, { timeoutMs: 1200 })
+          } catch {
+            // Remove the local record even if the companion is already gone.
+          }
+          state.mice.delete(requested)
+          if (legacyDefaultOwner === owner && record.companionId === 'default') {
+            legacyDefaultOwner = null
+          }
+          if (state.defaultId === requested) {
+            state.defaultId = state.mice.size > 0 ? state.mice.keys().next().value : null
+          }
+          return { ok: true, message: `已移除鼠标 mouse_id=${requested}。` }
         }
 
         if (action === 'show') {
-          const mouse = await ensureMouse(exec, { start: true })
+          const owner = ownerKeyOf(exec)
+          const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+          const mouse = await ensureMouseForOwner(exec, owner, requested)
           if (!mouse.kind) return fail(mouse.message)
           if (mouse.kind === 'uhid') {
+            if (requested) return fail('指定 mouse_id 需要 DSH Skydive Mouse 伴生 App 运行。')
             await uhidRequest('SHOW', { timeoutMs: 1200, signal })
             return { ok: true, message: '系统鼠标光标已显示。' }
           }
-          await mouseRequest({ cmd: 'show' }, { timeoutMs: 1200, signal })
-          return { ok: true, message: '悬浮鼠标已显示。' }
+          const state = ownerMouseState(owner)
+          if (requested) {
+            const record = state.mice.get(requested)
+            if (!record) return fail(`本 Agent 没有 mouse_id「${requested}」。`)
+            await mouseRequest({ cmd: 'show', mouse: record.companionId }, { timeoutMs: 1200, signal })
+            return { ok: true, message: `已显示鼠标 ${requested}（${record.color}）。` }
+          }
+          if (state.mice.size === 0) {
+            const created = await createAgentMouse(exec, owner, {})
+            if (created.error) return fail(created.error)
+            return { ok: true, message: `已创建并显示鼠标 ${created.record.localId}（${created.record.color}）。` }
+          }
+          for (const record of state.mice.values()) {
+            await mouseRequest({ cmd: 'show', mouse: record.companionId }, { timeoutMs: 1200, signal })
+          }
+          return { ok: true, message: `已显示本 Agent 的全部 ${state.mice.size} 个鼠标。` }
         }
 
         if (action === 'hide') {
+          const owner = ownerKeyOf(exec)
+          const state = agentMice.get(owner)
+          const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+          if (requested || (state && state.mice.size > 0)) {
+            if (!(await ensureCompanionApp(exec))) {
+              return fail('多鼠标需要 DSH Skydive Mouse 伴生 App 运行。')
+            }
+            if (!requested) {
+              for (const record of state.mice.values()) {
+                await mouseRequest({ cmd: 'hide', mouse: record.companionId }, { timeoutMs: 1200, signal })
+              }
+              return { ok: true, message: `已隐藏本 Agent 的 ${state.mice.size} 个鼠标。` }
+            }
+            const record = state?.mice.get(requested)
+            if (!record) return fail(`本 Agent 没有 mouse_id「${requested}」。`)
+            await mouseRequest({ cmd: 'hide', mouse: record.companionId }, { timeoutMs: 1200, signal })
+            return { ok: true, message: `已隐藏鼠标 ${requested}。` }
+          }
+          if (await mouseRunning()) {
+            if (legacyDefaultOwner === null) {
+              try {
+                await mouseRequest({ cmd: 'hide' }, { timeoutMs: 1200, signal })
+                return { ok: true, message: '悬浮鼠标已隐藏。' }
+              } catch {
+                // Fall through to the no-mouse message.
+              }
+            }
+            return { ok: true, message: '本 Agent 还没有创建过鼠标。' }
+          }
           if (await uhidPing()) {
             await uhidRequest('HIDE', { timeoutMs: 1200, signal })
             return { ok: true, message: '系统鼠标光标已隐藏。' }
           }
-          try {
-            await mouseRequest({ cmd: 'hide' }, { timeoutMs: 1200, signal })
-            return { ok: true, message: '悬浮鼠标已隐藏。' }
-          } catch {
-            return { ok: true, message: '没有运行中的虚拟鼠标。' }
-          }
+          return { ok: true, message: '没有运行中的虚拟鼠标。' }
         }
 
         if (action === 'clear_annotations') {
@@ -936,17 +1244,23 @@ function mouseTool(isEnabled) {
           const y = intArg('y', true)
           if (x.error) return fail(x.error)
           if (y.error) return fail(y.error)
-          const mouse = await ensureMouse(exec, { start: true })
+          const owner = ownerKeyOf(exec)
+          const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+          const mouse = await ensureMouseForOwner(exec, owner, requested)
           if (!mouse.kind) return fail(mouse.message)
           if (mouse.kind === 'uhid') {
+            if (requested) return fail('指定 mouse_id 需要 DSH Skydive Mouse 伴生 App 运行。')
             const screen = await captureScreen(exec, false)
             await prepareUhid(exec, screen.landscape)
             const reply = await uhidRequest(`MOVE ${x.value} ${y.value}`, { timeoutMs: 1500, signal })
             if (!reply.startsWith('OK')) return fail(reply)
             return { ok: true, message: `系统鼠标已移动到 (${x.value}, ${y.value})。` }
           }
-          await mouseRequest({ cmd: 'move', x: x.value, y: y.value, duration_ms: 120 }, { timeoutMs: 1500, signal })
-          return { ok: true, message: `悬浮鼠标已移动到 (${x.value}, ${y.value})。` }
+          const resolved = await resolveAgentMouse(exec, args)
+          if (resolved.error) return fail(resolved.error)
+          const record = resolved.record
+          await mouseRequest({ cmd: 'move', mouse: record.companionId, x: x.value, y: y.value, duration_ms: 120 }, { timeoutMs: 1500, signal })
+          return { ok: true, message: `鼠标 ${record.localId}（${record.color}）已移动到 (${x.value}, ${y.value})。` }
         }
 
         if (action === 'click') {
@@ -960,10 +1274,13 @@ function mouseTool(isEnabled) {
             return fail(`坐标 (${x.value}, ${y.value}) 不在截图 ${gesture.imageWidth}×${gesture.imageHeight} 内。`)
           }
           const button = args?.button === 'right' ? 'right' : 'left'
-          const mouse = await ensureMouse(exec, { start: true })
+          const owner = ownerKeyOf(exec)
+          const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+          const mouse = await ensureMouseForOwner(exec, owner, requested)
           if (!mouse.kind) return fail(mouse.message)
           let physical = null
           if (mouse.kind === 'uhid') {
+            if (requested) return fail('指定 mouse_id 需要 DSH Skydive Mouse 伴生 App 运行。')
             await prepareUhid(exec, gesture.imageWidth > gesture.imageHeight)
             physical = await physicalSizeForMouse(mouse, signal)
             const point = scaleImagePoint({ x: x.value, y: y.value }, gesture.imageWidth, gesture.imageHeight, physical)
@@ -990,9 +1307,12 @@ function mouseTool(isEnabled) {
               message: `${button === 'right' ? '右键（长按）' : '左键'}已执行于截图坐标 (${x.value}, ${y.value})（物理 ${point.x}, ${point.y}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
             }
           }
+          const resolved = await resolveAgentMouse(exec, args)
+          if (resolved.error) return fail(resolved.error)
+          const record = resolved.record
           physical = await physicalSizeForMouse(mouse, signal)
           const point = scaleImagePoint({ x: x.value, y: y.value }, gesture.imageWidth, gesture.imageHeight, physical)
-          await mouseRequest({ cmd: 'move', x: point.x, y: point.y, duration_ms: 100 }, { timeoutMs: 1500, signal })
+          await mouseRequest({ cmd: 'move', mouse: record.companionId, x: point.x, y: point.y, duration_ms: 100 }, { timeoutMs: 1500, signal })
           const phone = await callPhoneTool('tap_xy', {
             observation: gesture.observation,
             x: x.value,
@@ -1001,13 +1321,13 @@ function mouseTool(isEnabled) {
           }, exec)
           if (phone.isError) return fail(phone.text || '手机操控拒绝了这次点击。')
           try {
-            await mouseRequest({ cmd: 'pulse', button }, { timeoutMs: 1200, signal })
+            await mouseRequest({ cmd: 'pulse', mouse: record.companionId, button }, { timeoutMs: 1200, signal })
           } catch {
             // A missing ripple is not a failure.
           }
           return {
             ok: true,
-            message: `${button === 'right' ? '右键（长按）' : '左键'}已执行于截图坐标 (${x.value}, ${y.value})（物理 ${point.x}, ${point.y}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
+            message: `${button === 'right' ? '右键（长按）' : '左键'}已执行于截图坐标 (${x.value}, ${y.value})（物理 ${point.x}, ${point.y}），鼠标 ${record.localId}（${record.color}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
           }
         }
 
@@ -1027,10 +1347,13 @@ function mouseTool(isEnabled) {
             return fail(`截图坐标不在 ${gesture.imageWidth}×${gesture.imageHeight} 内。`)
           }
           const duration = Math.max(100, Math.min(2000, Number(args?.duration_ms) || 400))
-          const mouse = await ensureMouse(exec, { start: true })
+          const owner = ownerKeyOf(exec)
+          const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+          const mouse = await ensureMouseForOwner(exec, owner, requested)
           if (!mouse.kind) return fail(mouse.message)
           let physical = null
           if (mouse.kind === 'uhid') {
+            if (requested) return fail('指定 mouse_id 需要 DSH Skydive Mouse 伴生 App 运行。')
             await prepareUhid(exec, gesture.imageWidth > gesture.imageHeight)
             physical = await physicalSizeForMouse(mouse, signal)
             const start = scaleImagePoint({ x: x.value, y: y.value }, gesture.imageWidth, gesture.imageHeight, physical)
@@ -1061,10 +1384,13 @@ function mouseTool(isEnabled) {
               message: `拖动截图坐标 (${x.value}, ${y.value}) → (${x2.value}, ${y2.value}) 已执行（物理 ${start.x}, ${start.y} → ${end.x}, ${end.y}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
             }
           }
+          const resolved = await resolveAgentMouse(exec, args)
+          if (resolved.error) return fail(resolved.error)
+          const record = resolved.record
           physical = await physicalSizeForMouse(mouse, signal)
           const start = scaleImagePoint({ x: x.value, y: y.value }, gesture.imageWidth, gesture.imageHeight, physical)
           const end = scaleImagePoint({ x: x2.value, y: y2.value }, gesture.imageWidth, gesture.imageHeight, physical)
-          await mouseRequest({ cmd: 'drag', x: start.x, y: start.y, x2: end.x, y2: end.y, duration_ms: duration }, { timeoutMs: 2500, signal })
+          await mouseRequest({ cmd: 'drag', mouse: record.companionId, x: start.x, y: start.y, x2: end.x, y2: end.y, duration_ms: duration }, { timeoutMs: 2500, signal })
           const phone = await callPhoneTool('tap_xy', {
             observation: gesture.observation,
             x: x.value,
@@ -1077,7 +1403,7 @@ function mouseTool(isEnabled) {
           if (phone.isError) return fail(phone.text || '手机操控拒绝了这次拖动。')
           return {
             ok: true,
-            message: `拖动截图坐标 (${x.value}, ${y.value}) → (${x2.value}, ${y2.value}) 已执行（物理 ${start.x}, ${start.y} → ${end.x}, ${end.y}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
+            message: `拖动截图坐标 (${x.value}, ${y.value}) → (${x2.value}, ${y2.value}) 已执行（物理 ${start.x}, ${start.y} → ${end.x}, ${end.y}），鼠标 ${record.localId}（${record.color}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
           }
         }
 
@@ -1093,11 +1419,17 @@ function mouseTool(isEnabled) {
           }
           const direction = ['up', 'down', 'left', 'right'].includes(args?.direction) ? args.direction : 'down'
           const amount = Math.max(1, Math.min(3, Number(args?.amount) || 1))
-          const mouse = await ensureMouse(exec, { start: true })
+          const owner = ownerKeyOf(exec)
+          const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+          const mouse = await ensureMouseForOwner(exec, owner, requested)
           if (!mouse.kind) return fail(mouse.message)
           if (mouse.kind === 'uhid') {
+            if (requested) return fail('指定 mouse_id 需要 DSH Skydive Mouse 伴生 App 运行。')
             await prepareUhid(exec, gesture.imageWidth > gesture.imageHeight)
           }
+          const resolved = mouse.kind === 'companion' ? await resolveAgentMouse(exec, args) : { record: null }
+          if (resolved.error) return fail(resolved.error)
+          const record = resolved.record
           const physical = await physicalSizeForMouse(mouse, signal)
           const width = gesture.imageWidth
           const height = gesture.imageHeight
@@ -1156,7 +1488,7 @@ function mouseTool(isEnabled) {
               message: `滚动（${direction}）已执行于截图坐标 (${sx}, ${sy}) → (${ex}, ${ey})（物理 ${start.x}, ${start.y} → ${end.x}, ${end.y}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
             }
           }
-          await mouseRequest({ cmd: 'drag', x: start.x, y: start.y, x2: end.x, y2: end.y, duration_ms: 320 }, { timeoutMs: 2500, signal })
+          await mouseRequest({ cmd: 'drag', mouse: record.companionId, x: start.x, y: start.y, x2: end.x, y2: end.y, duration_ms: 320 }, { timeoutMs: 2500, signal })
           const phone = await callPhoneTool('tap_xy', {
             observation: gesture.observation,
             x: sx,
@@ -1169,7 +1501,7 @@ function mouseTool(isEnabled) {
           if (phone.isError) return fail(phone.text || '手机操控拒绝了这次滚动。')
           return {
             ok: true,
-            message: `滚动（${direction}）已执行于截图坐标 (${sx}, ${sy}) → (${ex}, ${ey})（物理 ${start.x}, ${start.y} → ${end.x}, ${end.y}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
+            message: `滚动（${direction}）已执行于截图坐标 (${sx}, ${sy}) → (${ex}, ${ey})（物理 ${start.x}, ${start.y} → ${end.x}, ${end.y}），鼠标 ${record.localId}（${record.color}）。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
           }
         }
 
@@ -1214,6 +1546,7 @@ export function apply(ctx) {
         // Storage is optional; keep the in-memory default when unavailable.
       }
     })()
+    ready.then(() => cleanupStaleCompanionMice()).catch(() => {})
 
     dsh.inject(['systemPrompt'], (sp) => {
       sp.systemPrompt.section({
@@ -1266,7 +1599,9 @@ export function apply(ctx) {
         // The UHID daemon may not be running yet; it still has the setting.
       }
       try {
-        await mouseRequest({ cmd: enabled ? 'show' : 'hide' }, { timeoutMs: 700 })
+        // Turning the mode off hides every coloured Agent cursor, not only the
+        // legacy default one. Turning it on leaves showing to the next tool call.
+        await mouseRequest({ cmd: enabled ? 'show' : 'hide_all' }, { timeoutMs: 700 })
       } catch {
         // The companion app may not be running yet.
       }
@@ -1387,10 +1722,19 @@ export function apply(ctx) {
           await release
           return
         }
-        try {
-          await mouseRequest({ cmd: 'hide' }, { timeoutMs: 800 })
-        } catch {
-          // The companion app is not running.
+        const owner = payload?.scope?.sessionId
+        if (owner) {
+          try {
+            await hideOwnerMice(owner)
+          } catch {
+            // The companion app is not running.
+          }
+        } else {
+          try {
+            await mouseRequest({ cmd: 'hide' }, { timeoutMs: 800 })
+          } catch {
+            // The companion app is not running.
+          }
         }
         try {
           await mouseRequest({ cmd: 'clear_annotations' }, { timeoutMs: 800 })
