@@ -1,10 +1,10 @@
 {
   "name": "local-dsh-go-android-skydive",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
-  "description": "DSH-go-Android-Skydive: 按 Agent 支持最多 5 个彩色鼠标（new_mouse/list_mice/remove_mouse），截图坐标操作，按需批注与租约释放。",
+  "description": "DSH-go-Android-Skydive: 鼠标/手柄/触屏三种模式，按 Agent 支持最多 5 个彩色鼠标，截图坐标操作，按需批注与租约释放。",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -117,5 +117,9 @@
     "assets/dsh-uhid-mouse.jar",
     "cordis.patch.yml",
     "README.md"
+  ],
+  "contributors": [
+    "Spacr8507",
+    "DeepSeek"
   ]
 }

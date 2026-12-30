@@ -15,6 +15,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
@@ -49,6 +50,7 @@ public class MouseOverlayService extends Service {
     public static final String CHANNEL_ID = "skydive_mouse";
     private static final String DEFAULT_MOUSE = "default";
     private static final int DEFAULT_COLOR = Color.rgb(47, 140, 255);
+    private static final long MAX_JOYSTICK_MS = 30000L;
 
     public static volatile boolean running = false;
     public static volatile String lastError = null;
@@ -83,6 +85,12 @@ public class MouseOverlayService extends Service {
         int y = 0;
         int color;
         ValueAnimator animator;
+        boolean joystickActive = false;
+        float joystickX = 0f;
+        float joystickY = 0f;
+        long joystickLast = 0L;
+        long joystickEndAt = 0L;
+        Runnable joystickTick = null;
 
         CursorState(String id, int color) {
             this.id = id;
@@ -310,6 +318,7 @@ public class MouseOverlayService extends Service {
 
     private void hideCursorOnMain(CursorState cursor) {
         if (cursor == null) return;
+        stopJoystickOnMain(cursor);
         if (cursor.animator != null) {
             cursor.animator.cancel();
             cursor.animator = null;
@@ -347,6 +356,7 @@ public class MouseOverlayService extends Service {
 
     private void animateCursorOnMain(final CursorState cursor, int toX, int toY, long duration) {
         if (cursor == null) return;
+        stopJoystickOnMain(cursor);
         if (!cursor.shown) showCursorOnMain(cursor);
         int[] size = screenSize();
         screenW = size[0];
@@ -390,6 +400,7 @@ public class MouseOverlayService extends Service {
 
     private void dragCursorOnMain(CursorState cursor, int x, int y, int x2, int y2, long duration) {
         if (cursor == null) return;
+        stopJoystickOnMain(cursor);
         if (!cursor.shown) showCursorOnMain(cursor);
         int[] size = screenSize();
         screenW = size[0];
@@ -404,6 +415,66 @@ public class MouseOverlayService extends Service {
         }
         placeCursorOnMain(cursor, sx, sy);
         animateCursorOnMain(cursor, ex, ey, Math.max(100L, Math.min(duration, 2000L)));
+    }
+
+    private void startJoystickOnMain(final CursorState cursor, float jx, float jy, long durationMs) {
+        if (cursor == null) return;
+        stopJoystickOnMain(cursor);
+        double magnitude = Math.hypot(jx, jy);
+        if (magnitude < 1.0) return;
+        if (magnitude > 100.0) {
+            jx = (float) (jx * 100.0 / magnitude);
+            jy = (float) (jy * 100.0 / magnitude);
+        }
+        cursor.joystickX = jx;
+        cursor.joystickY = jy;
+        cursor.joystickActive = true;
+        if (!cursor.shown) showCursorOnMain(cursor);
+        int[] size = screenSize();
+        screenW = size[0];
+        screenH = size[1];
+        cursor.joystickLast = SystemClock.uptimeMillis();
+        long applied = durationMs > 0L ? Math.min(durationMs, 60000L) : MAX_JOYSTICK_MS;
+        cursor.joystickEndAt = cursor.joystickLast + applied;
+        final Runnable tick = new Runnable() {
+            @Override
+            public void run() {
+                joystickTickOnMain(cursor);
+            }
+        };
+        cursor.joystickTick = tick;
+        mainHandler.postDelayed(tick, 40L);
+    }
+
+    private void joystickTickOnMain(final CursorState cursor) {
+        if (cursor == null || !cursor.joystickActive) return;
+        long now = SystemClock.uptimeMillis();
+        if (cursor.joystickEndAt > 0L && now >= cursor.joystickEndAt) {
+            stopJoystickOnMain(cursor);
+            return;
+        }
+        long dtMs = Math.max(1L, Math.min(80L, now - cursor.joystickLast));
+        cursor.joystickLast = now;
+        double magnitude = Math.hypot(cursor.joystickX, cursor.joystickY);
+        float speedFraction = (float) Math.min(1.0, magnitude / 100.0);
+        float maxSpeed = Math.max(screenW, screenH) * 0.5f;
+        float step = maxSpeed * speedFraction * (dtMs / 1000f);
+        double angle = Math.atan2(cursor.joystickY, cursor.joystickX);
+        int nx = clamp(Math.round(cursor.x + (float) Math.cos(angle) * step), 0, screenW);
+        int ny = clamp(Math.round(cursor.y + (float) Math.sin(angle) * step), 0, screenH);
+        placeCursorOnMain(cursor, nx, ny);
+        if (cursor.joystickActive && cursor.joystickTick != null) {
+            mainHandler.postDelayed(cursor.joystickTick, 40L);
+        }
+    }
+
+    private void stopJoystickOnMain(CursorState cursor) {
+        if (cursor == null) return;
+        cursor.joystickActive = false;
+        if (cursor.joystickTick != null) {
+            mainHandler.removeCallbacks(cursor.joystickTick);
+            cursor.joystickTick = null;
+        }
     }
 
     private int clamp(int value, int min, int max) {
@@ -531,7 +602,7 @@ public class MouseOverlayService extends Service {
         final JSONObject result = new JSONObject();
         if ("ping".equals(cmd)) {
             result.put("ok", true);
-            result.put("version", 2);
+            result.put("version", 3);
             result.put("running", true);
             result.put("count", cursors.size());
             return result;
@@ -631,6 +702,43 @@ public class MouseOverlayService extends Service {
                         result.put("ok", visible);
                         result.put("visible", visible);
                         if (!visible) result.put("error", lastError == null ? "overlay not visible" : lastError);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
+                }
+            });
+            return result;
+        }
+        if ("joystick".equals(cmd)) {
+            final float jx = (float) request.optDouble("joystick_x", request.optDouble("x", 0.0));
+            final float jy = (float) request.optDouble("joystick_y", request.optDouble("y", 0.0));
+            final long duration = Math.max(0L, Math.min(60000L, request.optLong("duration_ms", 0L)));
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    CursorState cursor = getOrCreateCursorOnMain(mouseId, color);
+                    startJoystickOnMain(cursor, jx, jy, duration);
+                    try {
+                        result.put("ok", true);
+                        result.put("active", cursor.joystickActive);
+                        result.put("x", cursor.x);
+                        result.put("y", cursor.y);
+                    } catch (Exception e) {
+                        // result is already valid JSON.
+                    }
+                }
+            });
+            return result;
+        }
+        if ("joystick_stop".equals(cmd)) {
+            runOnMainSync(new Runnable() {
+                @Override
+                public void run() {
+                    CursorState cursor = cursors.get(mouseId);
+                    stopJoystickOnMain(cursor);
+                    try {
+                        result.put("ok", true);
+                        result.put("active", false);
                     } catch (Exception e) {
                         // result is already valid JSON.
                     }

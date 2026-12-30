@@ -2,6 +2,8 @@
 
 DSH-go-Android-Skydive 是一个社区项目，不是 DSH Go 的官方发行版。整个仓库（插件、伴生 App、UHID 守护进程及文档）按 **AGPL-3.0** 发布；许可证全文见 [LICENSE](LICENSE)。
 
+共同作者：Spacr8507、DeepSeek。
+
 ## 参考的 DSH Go 源码
 
 本项目在实现 Skydive 指针视觉、批注视觉和手机控制集成时，参考了 **DSH Go** 项目（AGPL-3.0）：
@@ -23,7 +25,7 @@ DSH Go 的版权归其作者和贡献者所有，具体版权和许可信息以�
 
 ## 伴生 App
 
-`companion/` 是独立的 Android 应用 **DSH Skydive Mouse** 1.6.0 的源码，用于在 DSH Go 的 Skydive 模式中显示：
+`companion/` 是独立的 Android 应用 **DSH Skydive Mouse** 1.7.0 的源码，用于在 DSH Go 的 Skydive 模式中显示：
 
 - 可见的悬浮光标（与 DSH Go Skydive 指针风格一致的矢量光标）；
 - 点击波纹和按压反馈；
@@ -41,8 +43,8 @@ DSH Go 的版权归其作者和贡献者所有，具体版权和许可信息以�
 
 GitHub Releases 中的：
 
-- `DSH-go-Android-Skydive-0.8.0.tgz` — 插件 0.8.0 的 npm pack 包，内含 `plugin/` 中的插件源码和 `assets/dsh-uhid-mouse.jar`；
-- `DSH-Skydive-Mouse-1.6.0.apk` — 伴生 App 1.6.0 的安装包。
+- `DSH-go-Android-Skydive-0.9.0.tgz` — 插件 0.9.0 的 npm pack 包，内含 `plugin/` 中的插件源码和 `assets/dsh-uhid-mouse.jar`；
+- `DSH-Skydive-Mouse-1.7.0.apk` — 伴生 App 1.7.0 的安装包。
 
 Release 不包含签名密钥（keystore）、构建目录、旧版本或 DSH Go 自身的 APK/源码。签名密钥不随仓库或 Release 发布。
 

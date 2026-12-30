@@ -35,13 +35,13 @@ npm pack --pack-destination ../dist
 产物：
 
 ```text
-dist/local-dsh-go-android-skydive-0.8.0.tgz
+dist/local-dsh-go-android-skydive-0.9.0.tgz
 ```
 
 检查包内容：
 
 ```sh
-tar -tzf dist/local-dsh-go-android-skydive-0.8.0.tgz
+tar -tzf dist/local-dsh-go-android-skydive-0.9.0.tgz
 ```
 
 应只包含：
@@ -54,7 +54,7 @@ package/lib/index.js
 package/assets/dsh-uhid-mouse.jar
 ```
 
-> GitHub Release 的 `DSH-go-Android-Skydive-0.8.0.tgz` 使用本次提供的 0.8.0 包。仓库中的 `package.json` 补上了 `files` 清单，便于以后从源码重新打包；没有修改插件代码。
+> GitHub Release 的 `DSH-go-Android-Skydive-0.9.0.tgz` 使用本次提供的 0.9.0 包。仓库中的 `package.json` 补上了 `files` 清单，便于以后从源码重新打包；没有修改插件代码。
 
 安装验证（DSH 主机上）：
 
@@ -64,9 +64,9 @@ dsh plugin --profile web add /绝对路径/plugin
 
 然后在 DSH Go 里启用插件；改过 `plugin/lib/index.js` 后要重启本机引擎。Android 手机上也可以直接把上述 tgz 通过 **设置 › 插件 › 已安装 › 从本地导入** 安装。
 
-## 伴生 App：DSH Skydive Mouse 1.6.0
+## 伴生 App：DSH Skydive Mouse 1.7.0
 
-> `companion/AndroidManifest.xml` 目前用 `package="dev.dshgo.skydive"`、`versionName="1.6.0"`、`versionCode="7"`。发布新版本时先改这里，确保与 Release 标题一致。
+> `companion/AndroidManifest.xml` 目前用 `package="dev.dshgo.skydive"`、`versionName="1.7.0"`、`versionCode="8"`。发布新版本时先改这里，确保与 Release 标题一致。
 
 该 App 没有资源文件，使用 Android 平台自带的主题和图标（`android.R`），所以不需要额外的 `res/` 目录。
 
@@ -107,11 +107,11 @@ fi
 "$BUILD_TOOLS/apksigner" sign \
   --ks /path/to/your-release.keystore \
   --ks-key-alias your-key-alias \
-  --out build/DSH-Skydive-Mouse-1.6.0.apk \
+  --out build/DSH-Skydive-Mouse-1.7.0.apk \
   build/companion-aligned.apk
 
 # 6. 验证签名
-"$BUILD_TOOLS/apksigner" verify --verbose build/DSH-Skydive-Mouse-1.6.0.apk
+"$BUILD_TOOLS/apksigner" verify --verbose build/DSH-Skydive-Mouse-1.7.0.apk
 ```
 
 签名口令用你自己的密钥库管理，不要写进命令历史、脚本或仓库。没有 keystore 时可以先做到第 5 步校验编译结果；Release 的 APK 使用发布者自己的签名。

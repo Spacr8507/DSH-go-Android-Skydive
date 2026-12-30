@@ -91,3 +91,12 @@ scroll 需要在真正可滚动的列表页验证（B站主界面、设置列表
 - `show`/`hide`/`move`/`click`/`drag`/`scroll` 都可带 `mouse_id`；不传时使用本 Agent 的默认鼠标；`show`/`hide` 不传 id 时作用于本 Agent 的全部鼠标。
 
 鼠标颜色由伴生 App 的光标主体显示。多鼠标和颜色依赖 DSH Skydive Mouse 伴生 App（1.6.0+）；UHID 系统鼠标只提供单鼠标兜底。不同子 Agent 可使用不同颜色；子 Agent 的 turn 结束只会隐藏它自己的鼠标。
+
+
+## 三种输入模式
+
+- **鼠标模式**：`move` 移动、`click` 点击/长按、`drag` 拖动、`scroll` 滚动；行为和之前一致。
+- **手柄模式**：`skydive_mouse` 的 `joystick` 动作传入 `joystick_x`、`joystick_y`，它是半径 100 的虚拟圆圈内一点（-100..100）。离圆心越远速度越快，`atan2(y, x)` 决定方向（0°向右，90°向下）；伴生 App 持续移动光标。`joystick_stop` 停止，`duration_ms` 可限时（0/省略 = 持续，最长 30 秒安全上限），移动不点击。
+- **触屏模式**：`touch_tap` / `touch_long` 直接在截图坐标点按或长按，不移动可见光标；仍要求 `observation`、`image_width`、`image_height` 和截图坐标。触屏操作会自动停止本 Agent 的手柄移动。
+
+触屏模式需要先由 mcp__phone__screen(image:true) 取得 observation、image_width、image_height；鼠标模式的 click/drag/scroll 也仍使用截图坐标。手柄移动使用相对圆圈向量，不需要截图坐标。鼠标模式和手柄模式需要伴生 App 才能显示彩色光标，手柄循环由伴生 App 1.7.0+ 提供；触屏模式可直接走手机操控。

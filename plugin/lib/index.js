@@ -23,10 +23,12 @@ let uhidJarReady = Promise.resolve()
 const RULES = [
   'DSH Skydive 模式已开启。',
   '当用户明确要求操作这台手机时，先读屏，再用 DSH Go 的手机操控工具和 skydive_mouse 工具行动。',
-  '需要鼠标动作时用 skydive_mouse。第一次使用会通过 DSH Go 的 Android Shell 启动一个 UHID 系统鼠标（会弹一次 Android Shell 确认）；Android Shell 没开时它会退回伴生 App 并说明。',
+  '需要鼠标动作时用 skydive_mouse。鼠标模式沿用 move/click/drag/scroll；伴生 App 运行中时优先使用它（多鼠标和颜色必须用它），没有伴生 App 时才用 Android Shell 启动 UHID 单鼠标。',
   '调用 skydive_mouse 的 click/drag/scroll 前，先用 mcp__phone__screen(image:true) 拿一张当前截图，把屏幕号 observation、image_width、image_height 和截图坐标一起传给 skydive_mouse。截图坐标通常如 1300×854，不是物理屏 2800×1840；每换一屏都要重新读屏。DSH Go 自己的界面不给截图，先在桌面或普通 App 上操作。move 和画批注使用物理屏幕像素。',
   '一个 Agent 最多拥有 5 个鼠标：用 skydive_mouse 的 new_mouse 创建（可传 color 如 #000000 和自定义 mouse_id），用 list_mice 查看、remove_mouse 移除。之后在 show/hide/move/click/drag/scroll 里传 mouse_id；不同子 Agent 用不同颜色。move/click/drag/scroll 不传 mouse_id 时用本 Agent 默认鼠标；show/hide 不传时作用于本 Agent 全部鼠标。',
   '多鼠标和颜色需要 DSH Skydive Mouse 伴生 App；只有 UHID 系统鼠标时只能单鼠标、没有颜色。',
+  '手柄模式用 skydive_mouse 的 joystick 动作：joystick_x、joystick_y 是半径为 100 的虚拟圆圈内选的点，离圆心越远速度越快，角度决定移动方向（0°向右，90°向下）；joystick_stop 停止，传 duration_ms 可限时；持续模式有 30 秒安全上限。手柄移动只动光标，不点击；需要伴生 App 和本 Agent 的彩色鼠标。',
+  '触屏模式用 skydive_mouse 的 touch_tap / touch_long 动作：直接在截图坐标点按或长按，不移动可见鼠标；同样需要 observation、image_width、image_height 和截图坐标。',
   '需要在屏幕上圈画或指点时，用 skydive_mouse 的 draw_line、draw_arrow、draw_rect、draw_circle 动作（坐标用屏幕像素）；用 clear_annotations 清除。批注需要 DSH Skydive Mouse 伴生 App 运行，且会留在屏幕上直到清除。',
   '实际点击、长按和滑动仍由 DSH Go 手机操控工具执行，会走手机操控确认；不要绕过确认，也不要用未受控的捷径代替。',
   '遇到登录、验证码、支付、发送、删除、系统设置或你不确定的步骤，停下让用户确认或交给用户处理。',
@@ -584,6 +586,11 @@ async function cleanupStaleCompanionMice() {
   if (!(await mouseRunning())) return
   try {
     const listing = await mouseRequest({ cmd: 'list' }, { timeoutMs: 1200 })
+    try {
+      await mouseRequest({ cmd: 'joystick_stop', mouse: 'default' }, { timeoutMs: 800 })
+    } catch {
+      // Older companion builds do not support joystick.
+    }
     const mice = Array.isArray(listing?.mice) ? listing.mice : []
     for (const item of mice) {
       if (typeof item?.id === 'string' && item.id.startsWith('sd:')) {
@@ -970,6 +977,12 @@ function guideView(zh) {
               ? '每个 Agent 最多 5 个彩色鼠标：new_mouse 创建（可带 color 如 #000000、自定义 mouse_id），list_mice 查看，remove_mouse 移除；动作里传 mouse_id。不同子 Agent 可各用不同颜色；move/click/drag/scroll 不传时用本 Agent 默认鼠标，show/hide 不传时作用于本 Agent 全部鼠标。'
               : 'Each Agent can own up to 5 coloured cursors: create with new_mouse (optional color such as #000000 and mouse_id), inspect with list_mice, release with remove_mouse, and pass mouse_id to actions. Subagents can use different colours; omitting mouse_id uses the Agent\'s default mouse for move/click/drag/scroll and all its mice for show/hide.',
           },
+          {
+            title: zh ? '8. 手柄模式 / 触屏模式' : '8. Gamepad mode / Touch mode',
+            subtitle: zh
+              ? '鼠标模式：现有 move/click/drag/scroll。手柄模式：joystick 传入半径 100 虚拟圆圈内一点（离中心越远越快，角度定方向），joystick_stop 停止；移动光标不点击。触屏模式：touch_tap / touch_long 直接在截图坐标点按或长按，不移动光标。'
+              : 'Mouse mode uses the existing move/click/drag/scroll. Gamepad mode: joystick takes a point inside a virtual circle of radius 100 (distance controls speed, angle controls direction), joystick_stop stops it; it moves the cursor without clicking. Touch mode: touch_tap/touch_long tap or long-press the screenshot coordinate directly without moving the cursor.',
+          },
         ],
       },
       {
@@ -986,27 +999,29 @@ function guideView(zh) {
 function mouseTool(isEnabled) {
   return {
     name: 'skydive_mouse',
-    description: '在 DSH Skydive 模式下操作本机：移动系统可见的鼠标光标，执行左键、右键（长按）、拖动和滚动，并在屏幕上画线段、箭头、矩形、圆圈或清除批注。每个 Agent 可用 new_mouse 拥有最多 5 个不同颜色的鼠标，用 mouse_id 指定；不同子 Agent 可选择不同 #RRGGBB 颜色。click/drag/scroll 前必须先调用 mcp__phone__screen(image:true) 取一张模型实际收到的截图，然后把屏幕号、image_width、image_height 和截图坐标一起传入；DSH Go 自身界面不给截图，先在桌面或普通 App 上操作。真实输入仍通过 DSH Go 手机操控执行，会走确认。move 和画批注使用物理屏幕像素。',
+    description: '在 DSH Skydive 模式下操作本机，支持三种模式：鼠标模式用 move/click/drag/scroll；手柄模式用 joystick，输入半径为 100 的圆圈内一点，由距离决定速度、角度决定方向，持续移动光标，joystick_stop 停止；触屏模式用 touch_tap/touch_long，直接在截图坐标点按或长按，不移动光标。每个 Agent 可用 new_mouse 拥有最多 5 个不同颜色的鼠标，用 mouse_id 指定；不同子 Agent 可选择不同 #RRGGBB 颜色。click/drag/scroll 与 touch_tap/touch_long 前必须先调用 mcp__phone__screen(image:true) 取一张模型实际收到的截图，然后把屏幕号、image_width、image_height 和截图坐标一起传入；DSH Go 自身界面不给截图，先在桌面或普通 App 上操作。真实输入仍通过 DSH Go 手机操控执行，会走确认。move 和画批注使用物理屏幕像素。',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'show', 'hide', 'move', 'click', 'drag', 'scroll', 'new_mouse', 'list_mice', 'remove_mouse', 'draw_line', 'draw_arrow', 'draw_rect', 'draw_circle', 'clear_annotations'],
-          description: '动作：status/show/hide 管理可见光标；move 只移动；click 用 button 选左/右键；drag 从 x,y 滑到 x2,y2；scroll 按 direction 滚动；new_mouse 为本 Agent 创建彩色鼠标；list_mice 查看；remove_mouse 移除；draw_line/arrow 从 x,y 到 x2,y2；draw_rect 画圆角矩形；draw_circle 以 x,y 为圆心、radius 为半径；clear_annotations 清除批注。',
+          enum: ['status', 'show', 'hide', 'move', 'click', 'drag', 'scroll', 'joystick', 'joystick_stop', 'touch_tap', 'touch_long', 'new_mouse', 'list_mice', 'remove_mouse', 'draw_line', 'draw_arrow', 'draw_rect', 'draw_circle', 'clear_annotations'],
+          description: '动作：status/show/hide 管理可见光标；move 只移动；click 用 button 选左/右键；drag 从 x,y 滑到 x2,y2；scroll 按 direction 滚动；joystick 用手柄圆圈点移动光标；joystick_stop 停止手柄；touch_tap/touch_long 直接点按/长按；new_mouse 为本 Agent 创建彩色鼠标；list_mice 查看；remove_mouse 移除；draw_line/arrow 从 x,y 到 x2,y2；draw_rect 画圆角矩形；draw_circle 以 x,y 为圆心、radius 为半径；clear_annotations 清除批注。',
         },
-        x: { type: 'integer', description: 'x 坐标。click/drag/scroll 用最新的 mcp__phone__screen(image:true) 截图坐标（如 1300×854）；move 和画批注用物理屏幕像素。' },
-        y: { type: 'integer', description: 'y 坐标。click/drag/scroll 用截图坐标；move 和画批注用物理屏幕像素。' },
+        joystick_x: { type: 'number', description: 'joystick 用。虚拟圆圈（半径 100）内的 x，-100 到 100；离圆心越远速度越快，0 为停止。' },
+        joystick_y: { type: 'number', description: 'joystick 用。虚拟圆圈内的 y，-100 到 100；屏幕坐标中负数向上、正数向下。' },
+        x: { type: 'integer', description: 'x 坐标。click/drag/scroll、touch_tap/touch_long 用最新的 mcp__phone__screen(image:true) 截图坐标（如 1300×854）；move 和画批注用物理屏幕像素。' },
+        y: { type: 'integer', description: 'y 坐标。click/drag/scroll、touch_tap/touch_long 用截图坐标；move 和画批注用物理屏幕像素。' },
         x2: { type: 'integer', description: 'drag 的终点 x 坐标（截图坐标）。' },
         y2: { type: 'integer', description: 'drag 的终点 y 坐标（截图坐标）。' },
         mouse_id: { type: 'string', description: '可选/新建时可选。已有鼠标的本 Agent 内 id；new_mouse 可自定义 id；不传操作使用本 Agent 默认鼠标。' },
-        observation: { type: 'string', description: 'click/drag/scroll 必填。最近一次 mcp__phone__screen(image:true) 返回的屏幕号；换屏后要重新读屏拿新的。' },
-        image_width: { type: 'integer', description: 'click/drag/scroll 必填。手机工具返回的截图宽度（如 1300）。' },
-        image_height: { type: 'integer', description: 'click/drag/scroll 必填。手机工具返回的截图高度（如 854）。' },
-        button: { type: 'string', enum: ['left', 'right'], description: 'click 用，默认 left；right 会发长按。' },
+        observation: { type: 'string', description: 'click/drag/scroll、touch_tap/touch_long 必填。最近一次 mcp__phone__screen(image:true) 返回的屏幕号；换屏后要重新读屏拿新的。' },
+        image_width: { type: 'integer', description: 'click/drag/scroll、touch_tap/touch_long 必填。手机工具返回的截图宽度（如 1300）。' },
+        image_height: { type: 'integer', description: 'click/drag/scroll、touch_tap/touch_long 必填。手机工具返回的截图高度（如 854）。' },
+        button: { type: 'string', enum: ['left', 'right'], description: 'click 用，默认 left；right 会发长按。触屏长按请用 touch_long。' },
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'scroll 用，默认 down。' },
         amount: { type: 'integer', description: 'scroll 的幅度，1-3，默认 1。' },
-        duration_ms: { type: 'integer', description: 'drag 用时，100-2000 毫秒，默认 400。' },
+        duration_ms: { type: 'integer', description: 'drag 用时 100-2000 毫秒，默认 400；joystick 可选限时 0-60000 毫秒，省略或 0 表示持续移动直到 joystick_stop/回合结束（最长 30 秒）。' },
         radius: { type: 'integer', description: 'draw_circle 用，圆的半径（屏幕像素）。' },
         color: { type: 'string', description: 'new_mouse 的鼠标颜色或批注颜色，可选 red/green/yellow/orange/blue/white/black 或 #RRGGBB（如 #000000）。' },
         width: { type: 'integer', description: '批注线宽，1-40，默认 6。' },
@@ -1195,6 +1210,42 @@ function mouseTool(isEnabled) {
           return { ok: true, message: '没有运行中的虚拟鼠标。' }
         }
 
+        if (action === 'touch_tap' || action === 'touch_long') {
+          const x = intArg('x', true)
+          const y = intArg('y', true)
+          if (x.error) return fail(x.error)
+          if (y.error) return fail(y.error)
+          const gesture = gestureInputs(args)
+          if (gesture.error) return fail(gesture.error)
+          if (!imagePointIn(x.value, y.value, gesture.imageWidth, gesture.imageHeight)) {
+            return fail(`截图坐标 (${x.value}, ${y.value}) 不在 ${gesture.imageWidth}×${gesture.imageHeight} 内。`)
+          }
+          // Switching to direct touch should not leave a held gamepad stick
+          // moving a coloured cursor. Stop this Agent's sticks first.
+          const owner = ownerKeyOf(exec)
+          const state = agentMice.get(owner)
+          if (state && state.mice.size > 0 && await mouseRunning()) {
+            for (const record of state.mice.values()) {
+              try {
+                await mouseRequest({ cmd: 'joystick_stop', mouse: record.companionId }, { timeoutMs: 800, signal })
+              } catch {
+                // The companion cursor may already be gone.
+              }
+            }
+          }
+          const phone = await callPhoneTool('tap_xy', {
+            observation: gesture.observation,
+            x: x.value,
+            y: y.value,
+            action: action === 'touch_long' ? 'long' : 'tap',
+          }, exec)
+          if (phone.isError) return fail(phone.text || '手机操控拒绝了这次触屏操作。')
+          return {
+            ok: true,
+            message: `${action === 'touch_long' ? '触屏长按' : '触屏点按'}已执行于截图坐标 (${x.value}, ${y.value})，未移动可见光标。${phone.text ? ` ${phone.text.slice(0, 240)}` : ''}`.trim(),
+          }
+        }
+
         if (action === 'clear_annotations') {
           if (!(await mouseRunning())) {
             return fail('批注需要 DSH Skydive Mouse 伴生 App 运行。')
@@ -1261,6 +1312,76 @@ function mouseTool(isEnabled) {
           const record = resolved.record
           await mouseRequest({ cmd: 'move', mouse: record.companionId, x: x.value, y: y.value, duration_ms: 120 }, { timeoutMs: 1500, signal })
           return { ok: true, message: `鼠标 ${record.localId}（${record.color}）已移动到 (${x.value}, ${y.value})。` }
+        }
+
+        if (action === 'joystick') {
+          if (!(await ensureCompanionApp(exec))) {
+            return fail('手柄模式需要 DSH Skydive Mouse 伴生 App 运行。')
+          }
+          const resolved = await resolveAgentMouse(exec, args)
+          if (resolved.error) return fail(resolved.error)
+          const record = resolved.record
+          const jx = Number(args?.joystick_x ?? 0)
+          const jy = Number(args?.joystick_y ?? 0)
+          if (!Number.isFinite(jx) || !Number.isFinite(jy)) {
+            return fail('joystick_x 和 joystick_y 必须是数字。')
+          }
+          const distance = Math.hypot(jx, jy)
+          const scale = distance > 100 ? 100 / distance : 1
+          const pointX = jx * scale
+          const pointY = jy * scale
+          const speed = Math.min(100, Math.hypot(pointX, pointY))
+          let duration = 0
+          if (args?.duration_ms !== undefined && args?.duration_ms !== null) {
+            const parsed = Number(args.duration_ms)
+            if (!Number.isFinite(parsed) || parsed < 0) {
+              return fail('duration_ms 必须是非负数字。')
+            }
+            duration = Math.min(60000, Math.round(parsed))
+          }
+          const reply = await mouseRequest({
+            cmd: 'joystick',
+            mouse: record.companionId,
+            joystick_x: pointX,
+            joystick_y: pointY,
+            duration_ms: duration,
+          }, { timeoutMs: 1500, signal })
+          if (reply?.ok !== true) return fail(reply?.error || '手柄移动命令失败。')
+          if (speed < 1) {
+            return { ok: true, message: `鼠标 ${record.localId} 的手柄已回到圆心，停止移动。` }
+          }
+          const direction = (Math.atan2(pointY, pointX) * 180 / Math.PI + 360) % 360
+          const timing = duration > 0
+            ? `限时 ${duration}ms`
+            : '持续移动（最多 30 秒；用 joystick_stop 停止）'
+          return {
+            ok: true,
+            message: `鼠标 ${record.localId}（${record.color}）手柄：方向 ${Math.round(direction)}°（0°向右，90°向下），速度 ${Math.round(speed)}%，${timing}。`,
+          }
+        }
+
+        if (action === 'joystick_stop') {
+          const owner = ownerKeyOf(exec)
+          const state = agentMice.get(owner)
+          if (!state || state.mice.size === 0) {
+            return { ok: true, message: '本 Agent 没有可停止的手柄鼠标。' }
+          }
+          const requested = typeof args?.mouse_id === 'string' ? args.mouse_id.trim() : ''
+          let record
+          if (requested) {
+            record = state.mice.get(requested)
+            if (!record) return fail(`本 Agent 没有 mouse_id「${requested}」。`)
+          } else {
+            record = state.defaultId ? state.mice.get(state.defaultId) : null
+            if (!record) record = state.mice.values().next().value
+          }
+          try {
+            await ensureCompanionApp(exec)
+            await mouseRequest({ cmd: 'joystick_stop', mouse: record.companionId }, { timeoutMs: 1200, signal })
+          } catch {
+            // The cursor is already gone; there is nothing left to stop.
+          }
+          return { ok: true, message: `已停止手柄移动：鼠标 ${record.localId}。` }
         }
 
         if (action === 'click') {
